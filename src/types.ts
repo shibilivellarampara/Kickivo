@@ -14,21 +14,24 @@ export interface User {
 export interface Tournament {
   id: string;
   name: string;
+  slug?: string;
   description: string;
   type: TournamentType;
   creatorId: string;
   status: TournamentStatus;
   createdAt: string;
+  isPublic?: boolean;
   numberOfGroups?: number;
   advancingPerGroup?: number;
   maxTeams?: number;
   matchesPerDay?: number;
   homeAwayGroup?: boolean;
   homeAwayKnockout?: boolean;
+  chatEnabled?: boolean;
   startTime?: string; // HH:mm
   matchDuration?: number; // minutes
   hasLosersFinal?: boolean;
-  advancementType?: 'standard' | 'qualifier';
+  advancementType?: 'standard' | 'qualifier' | 'ladder';
   category?: 'football' | 'efootball';
   isEfootball?: boolean;
   editors?: string[];
@@ -40,6 +43,55 @@ export interface Tournament {
     photoURL?: string;
     addedAt?: string;
   }[];
+  seasonNumber?: number;
+  seasonYear?: string;
+  seriesId?: string;
+  previousSeasonId?: string;
+  championTeamId?: string;
+  championTeamName?: string;
+  championLogoURL?: string;
+  runnerUpTeamName?: string;
+  teamsCount?: number;
+  matchesCount?: number;
+  entryFee?: string;
+  prizeMoney?: string;
+  updatedAt?: any;
+}
+
+export interface RecruitmentPost {
+  id: string;
+  userId: string;
+  userName: string;
+  content: string;
+  type: 'looking_for_team' | 'looking_for_player' | 'friendly_match' | 'efootball_tournament' | 'tournament_open';
+  category?: 'football' | 'efootball';
+  isEfootball?: boolean;
+  whatsappLink?: string;
+  entryFee?: string;
+  prizeMoney?: string;
+  tournamentId?: string;
+  tournamentName?: string;
+  tournamentType?: TournamentType;
+  maxTeams?: number;
+  createdAt?: any;
+  updatedAt?: any;
+}
+
+export interface TournamentJoinRequest {
+  id: string;
+  tournamentId: string;
+  userId: string;
+  userName: string;
+  userPhoto?: string;
+  teamName: string;
+  shortName?: string;
+  teamNumber?: string;
+  logoURL?: string;
+  message?: string;
+  status: 'pending' | 'accepted' | 'rejected';
+  teamId?: string;
+  createdAt?: any;
+  updatedAt?: any;
 }
 
 export interface Team {
@@ -51,6 +103,38 @@ export interface Team {
   tournamentId: string;
   group?: string; // e.g. "Group A", "Group B" etc.
   shortName?: string;
+  teamNumber?: string;
+  claimToken?: string;
+}
+
+export interface TeamChatThread {
+  id: string;
+  tournamentId: string;
+  teamAId: string;
+  teamBId: string;
+  participantUids: string[];
+  lastMessageText?: string;
+  lastSenderUid?: string;
+  lastSenderTeamId?: string;
+  lastSenderName?: string;
+  lastSenderTeamName?: string;
+  lastMessageAt?: any;
+  createdAt?: any;
+  updatedAt?: any;
+}
+
+export interface TeamChatMessage {
+  id: string;
+  chatId: string;
+  tournamentId: string;
+  senderUid: string;
+  senderName: string;
+  senderPhoto?: string;
+  senderTeamId?: string;
+  senderTeamName?: string;
+  senderRole: 'team' | 'host';
+  text: string;
+  createdAt?: any;
 }
 
 export interface Match {
@@ -124,4 +208,13 @@ export interface MatchEvent {
   timestamp: string;
   isPenaltyShootout?: boolean; // True if goal was scored during a penalty shootout (tiebreaker)
   penaltyResult?: 'goal' | 'miss';
+}
+
+export interface PresenceSession {
+  id: string;
+  userId?: string | null;
+  userName?: string;
+  userPhoto?: string | null;
+  updatedAt: number;
+  state: 'online' | 'away' | 'offline';
 }

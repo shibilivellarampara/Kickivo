@@ -1,28 +1,34 @@
 import React from 'react';
 import { Match, Team } from '../../types';
-import { formatTeamName, getTeamShortName } from '../../utils/football';
+import { formatTeamName, getTeamShortName, getPossibleTeamsForMatchSlot, formatPossibleOpponentsLabel } from '../../utils/football';
 import { TeamSlot } from './TeamSlot';
 
 interface BracketMatchProps {
   match: Match;
   teams: Team[];
+  allMatches?: Match[];
   position: 'left' | 'right' | 'center';
   onSelect: (m: Match) => void;
   compact?: boolean;
   onSelectTeam?: (team: Team) => void;
 }
 
-export const BracketMatch: React.FC<BracketMatchProps> = ({ match, teams, position, onSelect, compact = false, onSelectTeam }) => {
+export const BracketMatch: React.FC<BracketMatchProps> = ({ match, teams, allMatches = [], position, onSelect, compact = false, onSelectTeam }) => {
   const teamA = teams.find(t => t.id === match.teamAId);
   const teamB = teams.find(t => t.id === match.teamBId);
   const isFinished = match.status === 'finished';
   const isAWinner = isFinished && (match.scoreA > match.scoreB || (match.scoreA === match.scoreB && (match.pensA || 0) > (match.pensB || 0)));
   const isBWinner = isFinished && (match.scoreB > match.scoreA || (match.scoreA === match.scoreB && (match.pensB || 0) > (match.pensA || 0)));
 
-  const displayAName = teamA ? formatTeamName(teamA.name) : (match.placeholderA || 'TBD');
-  const displayAShort = getTeamShortName(teamA, match.placeholderA);
-  const displayBName = teamB ? formatTeamName(teamB.name) : (match.placeholderB || 'TBD');
-  const displayBShort = getTeamShortName(teamB, match.placeholderB);
+  const possibleA = !teamA && allMatches.length > 0 ? getPossibleTeamsForMatchSlot(match, allMatches, teams, 'A') : [];
+  const possibleB = !teamB && allMatches.length > 0 ? getPossibleTeamsForMatchSlot(match, allMatches, teams, 'B') : [];
+  const possibleALabel = possibleA.length > 0 ? formatPossibleOpponentsLabel(possibleA) : null;
+  const possibleBLabel = possibleB.length > 0 ? formatPossibleOpponentsLabel(possibleB) : null;
+
+  const displayAName = teamA ? formatTeamName(teamA.name) : (possibleALabel?.compact || match.placeholderA || 'TBD');
+  const displayAShort = teamA ? getTeamShortName(teamA, match.placeholderA) : (possibleALabel ? '' : getTeamShortName(undefined, match.placeholderA));
+  const displayBName = teamB ? formatTeamName(teamB.name) : (possibleBLabel?.compact || match.placeholderB || 'TBD');
+  const displayBShort = teamB ? getTeamShortName(teamB, match.placeholderB) : (possibleBLabel ? '' : getTeamShortName(undefined, match.placeholderB));
 
   const textAlignClass = position === 'left' ? 'text-right' : position === 'right' ? 'text-left' : 'text-center';
   const flexDirectionClass = position === 'left' ? 'flex-row-reverse' : 'flex-row';
@@ -53,7 +59,9 @@ export const BracketMatch: React.FC<BracketMatchProps> = ({ match, teams, positi
               <div className={`text-xs font-black uppercase tracking-tighter truncate ${isAWinner ? 'text-emerald-500' : 'text-slate-900'} ${teamA && onSelectTeam ? 'group-hover/teamA:text-emerald-500 group-hover/teamA:underline' : ''}`}>
                 {displayAName}
               </div>
-              <div className="text-[10px] font-black text-slate-400 uppercase tracking-widest">{displayAShort}</div>
+              {displayAShort && (
+                <div className="text-[10px] font-black text-slate-400 uppercase tracking-widest">{displayAShort}</div>
+              )}
             </div>
             <div className="flex flex-col items-center">
               <span className={`text-xl font-black tabular-nums ${isAWinner ? 'text-emerald-500' : 'text-slate-300'}`}>
@@ -78,7 +86,9 @@ export const BracketMatch: React.FC<BracketMatchProps> = ({ match, teams, positi
               <div className={`text-xs font-black uppercase tracking-tighter truncate ${isBWinner ? 'text-emerald-500' : 'text-slate-900'} ${teamB && onSelectTeam ? 'group-hover/teamB:text-emerald-500 group-hover/teamB:underline' : ''}`}>
                 {displayBName}
               </div>
-              <div className="text-[10px] font-black text-slate-400 uppercase tracking-widest">{displayBShort}</div>
+              {displayBShort && (
+                <div className="text-[10px] font-black text-slate-400 uppercase tracking-widest">{displayBShort}</div>
+              )}
             </div>
             <div className="flex flex-col items-center">
               <span className={`text-xl font-black tabular-nums ${isBWinner ? 'text-emerald-500' : 'text-slate-300'}`}>

@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { usePWAInstall } from '../../hooks/usePWAInstall';
+import { useBodyScrollLock } from '../../hooks/useBodyScrollLock';
 import { Download, Share2, PlusSquare, X, Smartphone, Check } from 'lucide-react';
 
 interface PWAInstallButtonProps {
@@ -12,6 +13,8 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ variant = 'h
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showModal, setShowModal] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+
+  useBodyScrollLock(showModal);
 
   // If already running in standalone PWA mode, don't show unless it's in a menu showing installed status
   if (isInstalled && variant !== 'menu' && variant !== 'nav') {
@@ -92,8 +95,8 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ variant = 'h
 
       {/* Install Instruction Modal for iOS & Android */}
       {showModal && (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 animate-in fade-in duration-200">
-          <div className="relative w-full max-w-sm rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-2xl text-left overflow-hidden">
+        <div onClick={() => setShowModal(false)} className="fixed inset-0 z-[200] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 animate-in fade-in duration-200">
+          <div onClick={(e) => e.stopPropagation()} className="relative w-full max-w-sm rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-2xl text-left overflow-hidden">
             {/* Background glowing accent */}
             <div className="absolute top-0 right-0 w-36 h-36 bg-emerald-500/10 rounded-full blur-2xl pointer-events-none" />
 

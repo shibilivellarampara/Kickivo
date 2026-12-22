@@ -1,9 +1,11 @@
 import React, { useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { addDoc, collection } from 'firebase/firestore';
+import { addDoc, collection, serverTimestamp } from 'firebase/firestore';
 import { User as FirebaseUser } from 'firebase/auth';
+import { Globe, Lock, Coins, Trophy, MessageSquare, Link as LinkIcon } from 'lucide-react';
 import { db } from '../../lib/firebase';
 import { Tournament } from '../../types';
+import { slugifyTournamentName } from '../../utils/football';
 
 interface CreateTournamentViewProps {
   user: FirebaseUser | null;
@@ -14,11 +16,16 @@ interface CreateTournamentViewProps {
 export const CreateTournamentView: React.FC<CreateTournamentViewProps> = ({ user, onSuccess, onError }) => {
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
+  const [seasonNumber, setSeasonNumber] = useState(1);
+  const [seasonYear, setSeasonYear] = useState(() => new Date().getFullYear().toString());
   const [type, setType] = useState<Tournament['type']>('league');
   const [category, setCategory] = useState<'football' | 'efootball'>('football');
+  const [entryFee, setEntryFee] = useState('');
+  const [prizeMoney, setPrizeMoney] = useState('');
+  const [isPublic, setIsPublic] = useState(true);
   const [numberOfGroups, setNumberOfGroups] = useState(2);
   const [advancingPerGroup, setAdvancingPerGroup] = useState(2);
-  const [advancementType, setAdvancementType] = useState<'standard' | 'qualifier'>('standard');
+  const [advancementType, setAdvancementType] = useState<'standard' | 'qualifier' | 'ladder'>('standard');
   const [maxTeams, setMaxTeams] = useState(12);
   const [matchesPerDay, setMatchesPerDay] = useState(6);
   const [startTime, setStartTime] = useState('10:00');
@@ -27,38 +34,105 @@ export const CreateTournamentView: React.FC<CreateTournamentViewProps> = ({ user
   const [homeAwayGroup, setHomeAwayGroup] = useState(false);
   const [homeAwayKnockout, setHomeAwayKnockout] = useState(false);
   const [hasLosersFinal, setHasLosersFinal] = useState(false);
+  const [chatEnabled, setChatEnabled] = useState(true);
+  const [postToCommunity, setPostToCommunity] = useState(false);
+  const [communityMessage, setCommunityMessage] = useState('');
+  const [communityWhatsapp, setCommunityWhatsapp] = useState('');
   const [useDemoData, setUseDemoData] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submissionProgress, setSubmissionProgress] = useState(0);
 
+  const normalizeSafeUrl = (raw: string): string | null => {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    try {
+      const parsed = new URL(withProto);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+      return parsed.toString();
+    } catch {
+      return null;
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || isSubmitting) return;
+
+    let validatedWhatsapp: string | null = null;
+    if (postToCommunity && communityWhatsapp.trim()) {
+      validatedWhatsapp = normalizeSafeUrl(communityWhatsapp);
+      if (!validatedWhatsapp) {
+        onError('Please enter a valid WhatsApp group invite link (e.g. https://chat.whatsapp.com/...)');
+        return;
+      }
+    }
 
     setIsSubmitting(true);
     setSubmissionProgress(5);
     try {
       const docRef = await addDoc(collection(db, 'tournaments'), {
         name,
+        slug: slugifyTournamentName(name),
         description,
         type,
         category,
         isEfootball: category === 'efootball',
         numberOfGroups: type === 'league_playoff' ? numberOfGroups : 1,
         advancingPerGroup: (type === 'league_playoff' || (type === 'league' && advancingPerGroup > 0)) ? advancingPerGroup : null,
-        advancementType: advancingPerGroup === 3 ? 'qualifier' : 'standard',
+        advancementType:
+          advancingPerGroup === 8 && advancementType === 'ladder' && (type === 'league' || numberOfGroups === 1)
+            ? 'ladder'
+            : advancingPerGroup === 3 && (type === 'league' || numberOfGroups === 1)
+              ? 'qualifier'
+              : 'standard',
         maxTeams: Number(maxTeams),
         matchesPerDay: Number(matchesPerDay),
         startTime,
         matchDuration: enableTimer ? matchDuration : null,
-        homeAwayGroup: type === 'league' ? homeAwayGroup : false,
-        homeAwayKnockout: type === 'knockout' ? homeAwayKnockout : false,
-        hasLosersFinal: type === 'knockout' ? hasLosersFinal : false,
+        homeAwayGroup: (type === 'league' || type === 'league_playoff') ? homeAwayGroup : false,
+        homeAwayKnockout: (type === 'knockout' || type === 'league_playoff' || (type === 'league' && advancingPerGroup > 0)) ? homeAwayKnockout : false,
+        hasLosersFinal: (type === 'knockout' || type === 'league_playoff' || (type === 'league' && advancingPerGroup > 0)) ? hasLosersFinal : false,
+        chatEnabled,
         creatorId: user.uid,
         status: 'upcoming',
+        isPublic,
+        seasonNumber: Math.max(1, Number(seasonNumber) || 1),
+        seasonYear: seasonYear.trim() || new Date().getFullYear().toString(),
+        ...(category === 'efootball' && entryFee.trim() ? { entryFee: entryFee.trim() } : {}),
+        ...(category === 'efootball' && prizeMoney.trim() ? { prizeMoney: prizeMoney.trim() } : {}),
         createdAt: new Date(),
       });
       setSubmissionProgress(20);
+
+      if (postToCommunity) {
+        const formatLabel = type === 'league_playoff' ? 'Mixed League + Playoffs' : type === 'knockout' ? 'Knockout' : 'League';
+        const fallbackMsg = `${name.trim()} (${formatLabel} · ${maxTeams} teams) is open for entries! Request to join with your squad.${description.trim() ? ` — ${description.trim()}` : ''}`;
+        const postContent = (communityMessage.trim() || fallbackMsg).slice(0, 1000);
+        const recruitPayload: Record<string, any> = {
+          userId: user.uid,
+          userName: user.displayName || 'Host',
+          content: postContent,
+          type: category === 'efootball' ? 'efootball_tournament' : 'tournament_open',
+          category,
+          isEfootball: category === 'efootball',
+          tournamentId: docRef.id,
+          tournamentName: name.trim().slice(0, 100),
+          tournamentType: type,
+          maxTeams: Number(maxTeams),
+          createdAt: serverTimestamp(),
+        };
+        if (category === 'efootball' && entryFee.trim()) {
+          recruitPayload.entryFee = entryFee.trim().slice(0, 60);
+        }
+        if (category === 'efootball' && prizeMoney.trim()) {
+          recruitPayload.prizeMoney = prizeMoney.trim().slice(0, 60);
+        }
+        if (validatedWhatsapp) {
+          recruitPayload.whatsappLink = validatedWhatsapp.slice(0, 300);
+        }
+        await addDoc(collection(db, 'recruitment'), recruitPayload);
+      }
 
       if (useDemoData) {
         // Generate Demo Teams (European Elite)
@@ -125,33 +199,60 @@ export const CreateTournamentView: React.FC<CreateTournamentViewProps> = ({ user
     <motion.div 
       initial={{ opacity: 0, scale: 0.95 }}
       animate={{ opacity: 1, scale: 1 }}
-      className="max-w-2xl mx-auto bg-white dark:bg-slate-900 p-8 md:p-12 rounded-[40px] shadow-2xl border border-slate-100 dark:border-slate-800/80 shadow-slate-900/10"
+      className="max-w-2xl mx-auto bg-white dark:bg-slate-900 p-5 sm:p-7 md:p-8 rounded-2xl sm:rounded-3xl shadow-xl border border-slate-100 dark:border-slate-800/80 shadow-slate-900/10"
     >
-      <div className="text-center mb-10">
-        <h1 className="text-3xl font-black tracking-tight italic uppercase text-slate-900 dark:text-white">Create Tournament</h1>
-        <p className="text-slate-400 dark:text-slate-500 text-sm font-medium mt-2">Design your competition structure</p>
+      <div className="text-center mb-6">
+        <h1 className="text-2xl sm:text-3xl font-black tracking-tight italic uppercase text-slate-900 dark:text-white">Create Tournament</h1>
+        <p className="text-slate-400 dark:text-slate-500 text-xs sm:text-sm font-medium mt-1">Design your competition structure</p>
       </div>
 
-      <form onSubmit={handleSubmit} className="space-y-8">
-        <div className="space-y-6">
-          <div className="space-y-2">
-            <label className="text-xs font-bold uppercase tracking-widest text-slate-400">Competition Name</label>
+      <form onSubmit={handleSubmit} className="space-y-5">
+        <div className="space-y-4">
+          <div className="space-y-1.5">
+            <label className="text-[11px] font-bold uppercase tracking-widest text-slate-400">Competition Name</label>
             <input 
               required
               value={name}
               onChange={e => setName(e.target.value)}
-              className="w-full bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white px-5 py-4 rounded-2xl border border-slate-200 dark:border-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-bold text-lg"
+              className="w-full bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white px-4 py-3 rounded-xl border border-slate-200 dark:border-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-bold text-base"
               placeholder="e.g. Champions League 2024"
             />
           </div>
-          <div className="space-y-2">
-            <label className="text-xs font-bold uppercase tracking-widest text-slate-400">Tagline / Location</label>
+          <div className="space-y-1.5">
+            <label className="text-[11px] font-bold uppercase tracking-widest text-slate-400">Tagline / Location</label>
             <textarea 
               value={description}
               onChange={e => setDescription(e.target.value)}
-              className="w-full bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white px-5 py-4 rounded-2xl border border-slate-200 dark:border-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-medium h-24"
+              className="w-full bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white px-4 py-3 rounded-xl border border-slate-200 dark:border-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-medium h-20 text-sm"
               placeholder="Tell players about the venue, prize, or rules..."
             />
+          </div>
+          <div className="grid grid-cols-2 gap-4">
+            <div className="space-y-1.5">
+              <label className="text-[11px] font-bold uppercase tracking-widest text-slate-400">Season Number</label>
+              <input
+                type="number"
+                min={1}
+                max={999}
+                required
+                value={seasonNumber}
+                onChange={e => setSeasonNumber(Math.max(1, Number(e.target.value) || 1))}
+                className="w-full bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white px-4 py-3 rounded-xl border border-slate-200 dark:border-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-bold text-sm"
+                placeholder="1"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-[11px] font-bold uppercase tracking-widest text-slate-400">Season Year</label>
+              <input
+                type="text"
+                maxLength={15}
+                required
+                value={seasonYear}
+                onChange={e => setSeasonYear(e.target.value)}
+                className="w-full bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white px-4 py-3 rounded-xl border border-slate-200 dark:border-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-bold text-sm"
+                placeholder="e.g. 2026 or 2025/26"
+              />
+            </div>
           </div>
         </div>
 
@@ -208,6 +309,43 @@ export const CreateTournamentView: React.FC<CreateTournamentViewProps> = ({ user
               </div>
             </button>
           </div>
+
+          {category === 'efootball' && (
+            <motion.div
+              initial={{ opacity: 0, height: 0 }}
+              animate={{ opacity: 1, height: 'auto' }}
+              className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-4 rounded-2xl bg-indigo-50/50 dark:bg-indigo-950/20 border border-indigo-200/60 dark:border-indigo-800/50"
+            >
+              <div className="space-y-1.5">
+                <label className="text-[11px] font-bold uppercase tracking-widest text-indigo-700 dark:text-indigo-300 flex items-center gap-1.5">
+                  <Coins className="w-3.5 h-3.5 text-amber-500" />
+                  Entry Fee (Optional)
+                </label>
+                <input
+                  type="text"
+                  maxLength={60}
+                  value={entryFee}
+                  onChange={e => setEntryFee(e.target.value)}
+                  placeholder="e.g. Free, ₹50, or $5"
+                  className="w-full bg-white dark:bg-slate-950 text-slate-900 dark:text-white px-4 py-2.5 rounded-xl border border-indigo-200/70 dark:border-indigo-800/60 focus:outline-none focus:ring-2 focus:ring-indigo-500 font-bold text-sm"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-[11px] font-bold uppercase tracking-widest text-indigo-700 dark:text-indigo-300 flex items-center gap-1.5">
+                  <Trophy className="w-3.5 h-3.5 text-emerald-500" />
+                  Prize Money (Optional)
+                </label>
+                <input
+                  type="text"
+                  maxLength={60}
+                  value={prizeMoney}
+                  onChange={e => setPrizeMoney(e.target.value)}
+                  placeholder="e.g. ₹2,000, Trophy, Coins"
+                  className="w-full bg-white dark:bg-slate-950 text-slate-900 dark:text-white px-4 py-2.5 rounded-xl border border-indigo-200/70 dark:border-indigo-800/60 focus:outline-none focus:ring-2 focus:ring-indigo-500 font-bold text-sm"
+                />
+              </div>
+            </motion.div>
+          )}
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
@@ -216,7 +354,10 @@ export const CreateTournamentView: React.FC<CreateTournamentViewProps> = ({ user
             <div className="flex bg-slate-100 dark:bg-slate-950 p-1 rounded-2xl border border-slate-200 dark:border-slate-800">
               <button 
                 type="button"
-                onClick={() => setType('league')}
+                onClick={() => {
+                  setType('league');
+                  if (advancingPerGroup === 1) setAdvancingPerGroup(2);
+                }}
                 className={`flex-1 py-3 px-4 rounded-xl text-xs font-bold uppercase tracking-wider transition-all ${type === 'league' ? 'bg-white dark:bg-slate-800 shadow-sm text-emerald-500' : 'text-slate-400 dark:text-slate-500'}`}
               >
                 League
@@ -230,7 +371,19 @@ export const CreateTournamentView: React.FC<CreateTournamentViewProps> = ({ user
               </button>
               <button 
                 type="button"
-                onClick={() => setType('league_playoff')}
+                onClick={() => {
+                  setType('league_playoff');
+                  if (numberOfGroups === 1) {
+                    const allowed = [
+                      2, 3, 4, 6,
+                      ...(Number(maxTeams) > 8 ? [8] : []),
+                      ...(Number(maxTeams) >= 12 ? [12] : []),
+                    ];
+                    if (!allowed.includes(advancingPerGroup)) setAdvancingPerGroup(2);
+                  } else if (![1, 2, 4].includes(advancingPerGroup)) {
+                    setAdvancingPerGroup(2);
+                  }
+                }}
                 className={`flex-1 py-3 px-4 rounded-xl text-xs font-bold uppercase tracking-wider transition-all ${type === 'league_playoff' ? 'bg-white dark:bg-slate-800 shadow-sm text-emerald-500' : 'text-slate-400 dark:text-slate-500'}`}
               >
                 Mixed
@@ -249,6 +402,13 @@ export const CreateTournamentView: React.FC<CreateTournamentViewProps> = ({ user
                 const val = Number(e.target.value);
                 setMaxTeams(val);
                 if (val > 0) setMatchesPerDay(Math.max(1, Math.floor(val / 2)));
+                if (val < 12 && advancingPerGroup === 12) {
+                  setAdvancingPerGroup(val > 8 ? 8 : 4);
+                  setAdvancementType('standard');
+                } else if (val <= 8 && advancingPerGroup === 8) {
+                  setAdvancingPerGroup(4);
+                  setAdvancementType('standard');
+                }
               }}
               className="w-full bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white px-5 py-4 rounded-2xl border border-slate-200 dark:border-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-medium"
               placeholder="e.g. 12"
@@ -317,43 +477,107 @@ export const CreateTournamentView: React.FC<CreateTournamentViewProps> = ({ user
                )}
             </div>
           </div>
-          <div className="space-y-4 pt-4">
-             {type === 'league' && (
-               <div className="flex items-center gap-3">
+          <div className="space-y-3 p-4 bg-slate-50 dark:bg-slate-950/40 rounded-2xl border border-slate-200 dark:border-slate-800">
+             <span className="text-[10px] font-black uppercase tracking-widest text-slate-400 block">
+               Match Options (Optional)
+             </span>
+             {(type === 'league' || type === 'league_playoff') && (
+               <label htmlFor="ha-group" className="flex items-center gap-3 cursor-pointer select-none">
                  <input 
                    type="checkbox"
                    id="ha-group"
                    checked={homeAwayGroup}
                    onChange={e => setHomeAwayGroup(e.target.checked)}
-                   className="w-5 h-5 accent-emerald-500 cursor-pointer disabled:opacity-30"
+                   className="w-4 h-4 accent-emerald-500 cursor-pointer shrink-0"
                  />
-                 <label htmlFor="ha-group" className="text-xs font-bold text-slate-500 dark:text-slate-400 cursor-pointer">Home & Away (Groups)</label>
-               </div>
+                 <span className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                   Home &amp; Away ({type === 'league_playoff' ? 'Group Stage' : 'League Fixtures'})
+                 </span>
+               </label>
              )}
-             {type === 'knockout' && (
+             {(type === 'knockout' || type === 'league_playoff' || (type === 'league' && advancingPerGroup > 0)) && (
                <>
-                 <div className="flex items-center gap-3">
+                 <label htmlFor="ha-knockout" className="flex items-center gap-3 cursor-pointer select-none">
                    <input 
                      type="checkbox"
                      id="ha-knockout"
                      checked={homeAwayKnockout}
                      onChange={e => setHomeAwayKnockout(e.target.checked)}
-                     className="w-5 h-5 accent-emerald-500 cursor-pointer disabled:opacity-30"
+                     className="w-4 h-4 accent-emerald-500 cursor-pointer shrink-0"
                    />
-                   <label htmlFor="ha-knockout" className="text-xs font-bold text-slate-500 dark:text-slate-400 cursor-pointer">Home & Away (Knockout)</label>
-                 </div>
-                 <div className="flex items-center gap-3">
+                   <span className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                     Home &amp; Away ({type === 'knockout' ? 'Knockout' : 'Playoffs / Knockout'})
+                   </span>
+                 </label>
+                 <label htmlFor="losers-final" className="flex items-center gap-3 cursor-pointer select-none">
                    <input 
                      type="checkbox"
                      id="losers-final"
                      checked={hasLosersFinal}
                      onChange={e => setHasLosersFinal(e.target.checked)}
-                     className="w-5 h-5 accent-emerald-500 cursor-pointer disabled:opacity-30"
+                     className="w-4 h-4 accent-emerald-500 cursor-pointer shrink-0"
                    />
-                   <label htmlFor="losers-final" className="text-xs font-bold text-slate-500 dark:text-slate-400 cursor-pointer">Include Losers Final (3rd Place)</label>
-                 </div>
+                   <span className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                     Include Losers Final (3rd Place)
+                   </span>
+                 </label>
                </>
              )}
+             <label htmlFor="chat-enabled" className="flex items-center gap-3 cursor-pointer select-none">
+               <input
+                 type="checkbox"
+                 id="chat-enabled"
+                 checked={chatEnabled}
+                 onChange={e => setChatEnabled(e.target.checked)}
+                 className="w-4 h-4 accent-emerald-500 cursor-pointer shrink-0"
+               />
+               <span className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                 Enable Opponent Team Chat
+               </span>
+             </label>
+          </div>
+        </div>
+
+        {/* Tournament Visibility: Public vs Private / Link Only */}
+        <div className="space-y-3 pt-4 border-t border-slate-100 dark:border-slate-800">
+          <label className="text-xs font-bold uppercase tracking-widest text-slate-400">
+            Tournament Visibility
+          </label>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <button
+              type="button"
+              onClick={() => setIsPublic(true)}
+              className={`p-4 rounded-2xl border text-left transition-all cursor-pointer ${
+                isPublic
+                  ? 'bg-emerald-500/10 border-emerald-500 text-emerald-600 dark:text-emerald-400 shadow-sm'
+                  : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-500 hover:border-slate-300'
+              }`}
+            >
+              <div className="flex items-center gap-2 font-bold text-sm">
+                <Globe className="w-4 h-4 text-emerald-500" />
+                <span>Public Tournament</span>
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5 leading-normal">
+                Visible to everyone on the home screen and public discovery.
+              </p>
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsPublic(false)}
+              className={`p-4 rounded-2xl border text-left transition-all cursor-pointer ${
+                !isPublic
+                  ? 'bg-amber-500/10 border-amber-500 text-amber-600 dark:text-amber-400 shadow-sm'
+                  : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-500 hover:border-slate-300'
+              }`}
+            >
+              <div className="flex items-center gap-2 font-bold text-sm">
+                <Lock className="w-4 h-4 text-amber-500" />
+                <span>Private (Link Only)</span>
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1.5 leading-normal">
+                Hidden from home feed. Visible and joinable only by players with the link.
+              </p>
+            </button>
           </div>
         </div>
 
@@ -366,17 +590,69 @@ export const CreateTournamentView: React.FC<CreateTournamentViewProps> = ({ user
             <div className="space-y-2">
               <label className="text-xs font-bold uppercase tracking-widest text-slate-400">Playoffs / Qualification Cutoff</label>
               <select 
-                value={advancingPerGroup}
-                onChange={e => setAdvancingPerGroup(Number(e.target.value))}
+                value={advancingPerGroup === 8 && advancementType === 'ladder' ? '8_ladder' : String(advancingPerGroup)}
+                onChange={e => {
+                  const raw = e.target.value;
+                  if (raw === '8_ladder') {
+                    setAdvancingPerGroup(8);
+                    setAdvancementType('ladder');
+                  } else {
+                    const num = Number(raw);
+                    setAdvancingPerGroup(num);
+                    setAdvancementType(num === 3 ? 'qualifier' : 'standard');
+                  }
+                }}
                 className="w-full bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white px-5 py-4 rounded-2xl border border-slate-200 dark:border-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-medium"
               >
-                <option value={0}>None (Pure League Table)</option>
-                <option value={2}>Top 2 Teams (Grand Final)</option>
-                <option value={3}>Top 3 Teams (1st to Final, 2nd vs 3rd Qualifier)</option>
-                <option value={4}>Top 4 Teams (Semi-finals)</option>
-                <option value={6}>Top 6 Teams (Top 2 to Semis, 3rd–6th to Playoffs)</option>
+                <option value="0">None (Pure League Table)</option>
+                <option value="2">Top 2 Teams (Grand Final)</option>
+                <option value="3">Top 3 Teams (1st to Final, 2nd vs 3rd Qualifier)</option>
+                <option value="4">Top 4 Teams (Semi-finals)</option>
+                <option value="6">Top 6 Teams (Top 2 to Semis, 3rd–6th to Playoffs)</option>
+                {Number(maxTeams) > 8 && (
+                  <>
+                    <option value="8">Top 8 Teams (Seeded Quarter-finals)</option>
+                    <option value="8_ladder">Top 8 Ladder (1–2 Semis, 3–4 QFs, 5–8 Play-in)</option>
+                  </>
+                )}
+                {Number(maxTeams) >= 12 && (
+                  <option value="12">Top 12 Teams (Top 4 Direct QFs, 5th–12th Play-in)</option>
+                )}
               </select>
             </div>
+            {advancingPerGroup === 12 && (
+              <div className="p-4 bg-blue-50 dark:bg-blue-950/20 rounded-2xl border border-blue-100 dark:border-blue-900/30">
+                <p className="text-[10px] font-bold text-blue-700 dark:text-blue-400 uppercase tracking-widest flex items-center gap-2">
+                  <span className="w-2 h-2 bg-blue-500 rounded-full animate-pulse" />
+                  Top 12 Playoff System Active
+                </p>
+                <p className="text-[10px] text-blue-600 dark:text-blue-400 mt-1">
+                  1st–4th advance direct to Quarter-finals. 5th vs 12th, 6th vs 11th, 7th vs 10th &amp; 8th vs 9th play in the Play-in round.
+                </p>
+              </div>
+            )}
+            {advancingPerGroup === 8 && advancementType === 'ladder' && (
+              <div className="p-4 bg-blue-50 dark:bg-blue-950/20 rounded-2xl border border-blue-100 dark:border-blue-900/30">
+                <p className="text-[10px] font-bold text-blue-700 dark:text-blue-400 uppercase tracking-widest flex items-center gap-2">
+                  <span className="w-2 h-2 bg-blue-500 rounded-full animate-pulse" />
+                  Top 8 Stepped-Bye Ladder Active
+                </p>
+                <p className="text-[10px] text-blue-600 dark:text-blue-400 mt-1">
+                  1st &amp; 2nd go straight to Semi-finals. 3rd &amp; 4th go straight to Quarter-finals. 5th vs 8th &amp; 6th vs 7th play in the Play-in round.
+                </p>
+              </div>
+            )}
+            {advancingPerGroup === 8 && advancementType !== 'ladder' && (
+              <div className="p-4 bg-emerald-50 dark:bg-emerald-950/20 rounded-2xl border border-emerald-100 dark:border-emerald-900/30">
+                <p className="text-[10px] font-bold text-emerald-700 dark:text-emerald-400 uppercase tracking-widest flex items-center gap-2">
+                  <span className="w-2 h-2 bg-emerald-500 rounded-full animate-pulse" />
+                  Top 8 Quarter-final System Active
+                </p>
+                <p className="text-[10px] text-emerald-600 dark:text-emerald-500 mt-1">
+                  Top 8 teams advance to seeded Quarter-finals (1st vs 8th, 4th vs 5th, 2nd vs 7th, 3rd vs 6th).
+                </p>
+              </div>
+            )}
             {advancingPerGroup === 6 && (
               <div className="p-4 bg-emerald-50 dark:bg-emerald-950/20 rounded-2xl border border-emerald-100 dark:border-emerald-900/30">
                 <p className="text-[10px] font-bold text-emerald-700 dark:text-emerald-400 uppercase tracking-widest flex items-center gap-2">
@@ -421,7 +697,17 @@ export const CreateTournamentView: React.FC<CreateTournamentViewProps> = ({ user
                 onChange={e => {
                   const val = Number(e.target.value);
                   setNumberOfGroups(val);
-                  if (val !== 1) setAdvancementType('standard');
+                  if (val !== 1) {
+                    setAdvancementType('standard');
+                    if (![1, 2, 4].includes(advancingPerGroup)) setAdvancingPerGroup(2);
+                  } else {
+                    const allowed = [
+                      2, 3, 4, 6,
+                      ...(Number(maxTeams) > 8 ? [8] : []),
+                      ...(Number(maxTeams) >= 12 ? [12] : []),
+                    ];
+                    if (!allowed.includes(advancingPerGroup)) setAdvancingPerGroup(2);
+                  }
                 }}
                 className="w-full bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white px-5 py-4 rounded-2xl border border-slate-200 dark:border-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-medium"
               >
@@ -431,16 +717,74 @@ export const CreateTournamentView: React.FC<CreateTournamentViewProps> = ({ user
             <div className="space-y-2">
               <label className="text-xs font-bold uppercase tracking-widest text-slate-400">Advancing to Knockout</label>
               <select 
-                value={advancingPerGroup}
-                onChange={e => setAdvancingPerGroup(Number(e.target.value))}
+                value={numberOfGroups === 1 && advancingPerGroup === 8 && advancementType === 'ladder' ? '8_ladder' : String(advancingPerGroup)}
+                onChange={e => {
+                  const raw = e.target.value;
+                  if (raw === '8_ladder') {
+                    setAdvancingPerGroup(8);
+                    setAdvancementType('ladder');
+                  } else {
+                    const num = Number(raw);
+                    setAdvancingPerGroup(num);
+                    setAdvancementType(numberOfGroups === 1 && num === 3 ? 'qualifier' : 'standard');
+                  }
+                }}
                 className="w-full bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white px-5 py-4 rounded-2xl border border-slate-200 dark:border-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500 font-medium"
               >
-                {numberOfGroups === 1 
-                  ? [2, 3, 4, 6].map(n => <option key={n} value={n}>Top {n} Teams</option>)
-                  : [1, 2, 4].map(n => <option key={n} value={n}>Top {n} per Group</option>)
-                }
+                {numberOfGroups === 1 ? (
+                  <>
+                    <option value="2">Top 2 Teams (Grand Final)</option>
+                    <option value="3">Top 3 Teams (Qualifier)</option>
+                    <option value="4">Top 4 Teams (Semi-finals)</option>
+                    <option value="6">Top 6 Teams (Top 2 Bye)</option>
+                    {Number(maxTeams) > 8 && (
+                      <>
+                        <option value="8">Top 8 Teams (Seeded Quarter-finals)</option>
+                        <option value="8_ladder">Top 8 Ladder (1–2 Semis, 3–4 QFs, 5–8 Play-in)</option>
+                      </>
+                    )}
+                    {Number(maxTeams) >= 12 && (
+                      <option value="12">Top 12 Teams (Top 4 Direct QFs, 5th–12th Play-in)</option>
+                    )}
+                  </>
+                ) : (
+                  [1, 2, 4].map(n => <option key={n} value={String(n)}>Top {n} per Group</option>)
+                )}
               </select>
             </div>
+            {numberOfGroups === 1 && advancingPerGroup === 12 && (
+              <div className="col-span-2 p-4 bg-blue-50 dark:bg-blue-950/20 rounded-2xl border border-blue-100 dark:border-blue-900/30">
+                <p className="text-[10px] font-bold text-blue-700 dark:text-blue-400 uppercase tracking-widest flex items-center gap-2">
+                  <span className="w-2 h-2 bg-blue-500 rounded-full animate-pulse" />
+                  Top 12 Playoff System Active
+                </p>
+                <p className="text-[10px] text-blue-600 dark:text-blue-400 mt-1">
+                  1st–4th advance direct to Quarter-finals. 5th vs 12th, 6th vs 11th, 7th vs 10th &amp; 8th vs 9th play in the Play-in round.
+                </p>
+              </div>
+            )}
+            {numberOfGroups === 1 && advancingPerGroup === 8 && advancementType === 'ladder' && (
+              <div className="col-span-2 p-4 bg-blue-50 dark:bg-blue-950/20 rounded-2xl border border-blue-100 dark:border-blue-900/30">
+                <p className="text-[10px] font-bold text-blue-700 dark:text-blue-400 uppercase tracking-widest flex items-center gap-2">
+                  <span className="w-2 h-2 bg-blue-500 rounded-full animate-pulse" />
+                  Top 8 Stepped-Bye Ladder Active
+                </p>
+                <p className="text-[10px] text-blue-600 dark:text-blue-400 mt-1">
+                  1st &amp; 2nd go straight to Semi-finals. 3rd &amp; 4th go straight to Quarter-finals. 5th vs 8th &amp; 6th vs 7th play in the Play-in round.
+                </p>
+              </div>
+            )}
+            {numberOfGroups === 1 && advancingPerGroup === 8 && advancementType !== 'ladder' && (
+              <div className="col-span-2 p-4 bg-emerald-50 dark:bg-emerald-950/20 rounded-2xl border border-emerald-100 dark:border-emerald-900/30">
+                <p className="text-[10px] font-bold text-emerald-700 dark:text-emerald-400 uppercase tracking-widest flex items-center gap-2">
+                  <span className="w-2 h-2 bg-emerald-500 rounded-full animate-pulse" />
+                  Top 8 Quarter-final System Active
+                </p>
+                <p className="text-[10px] text-emerald-600 dark:text-emerald-500 mt-1">
+                  Top 8 teams advance to seeded Quarter-finals (1st vs 8th, 4th vs 5th, 2nd vs 7th, 3rd vs 6th).
+                </p>
+              </div>
+            )}
             {numberOfGroups === 1 && advancingPerGroup === 6 && (
               <div className="col-span-2 p-4 bg-emerald-50 dark:bg-emerald-950/20 rounded-2xl border border-emerald-100 dark:border-emerald-900/30">
                 <p className="text-[10px] font-bold text-emerald-700 dark:text-emerald-400 uppercase tracking-widest flex items-center gap-2">
@@ -469,6 +813,63 @@ export const CreateTournamentView: React.FC<CreateTournamentViewProps> = ({ user
             )}
           </motion.div>
         )}
+        {/* Post in Community Recruitment Option */}
+        <div className={`space-y-3 p-5 rounded-2xl border transition-all ${
+          postToCommunity
+            ? 'bg-emerald-50/70 dark:bg-emerald-950/20 border-emerald-500/50'
+            : 'bg-slate-50 dark:bg-slate-950/40 border-slate-200 dark:border-slate-800'
+        }`}>
+          <div className="flex items-start gap-3">
+            <input
+              type="checkbox"
+              id="post-community"
+              checked={postToCommunity}
+              onChange={e => setPostToCommunity(e.target.checked)}
+              className="w-5 h-5 mt-0.5 accent-emerald-500 cursor-pointer shrink-0"
+            />
+            <label htmlFor="post-community" className="text-sm font-bold text-slate-800 dark:text-slate-200 cursor-pointer flex-1">
+              <span className="flex items-center gap-1.5">
+                <MessageSquare className="w-4 h-4 text-emerald-500" />
+                <span>Post in Community Recruitment</span>
+              </span>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 font-medium mt-0.5 leading-relaxed">
+                Share this tournament on the home Community Recruitment board so players/teams can send join requests for you to accept.
+              </p>
+            </label>
+          </div>
+
+          {postToCommunity && (
+            <div className="space-y-3 pt-2 border-t border-emerald-500/20">
+              <div className="space-y-1.5">
+                <label className="text-[10px] font-black uppercase tracking-widest text-emerald-700 dark:text-emerald-300">
+                  Community Invitation Message (Optional)
+                </label>
+                <textarea
+                  maxLength={1000}
+                  value={communityMessage}
+                  onChange={e => setCommunityMessage(e.target.value)}
+                  placeholder="Looking for squads to join! Tap Request to Join and I'll approve your team..."
+                  className="w-full bg-white dark:bg-slate-950 text-slate-900 dark:text-white px-4 py-2.5 rounded-xl border border-emerald-200 dark:border-emerald-800/60 focus:outline-none focus:ring-2 focus:ring-emerald-500 text-xs h-20"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-[10px] font-black uppercase tracking-widest text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
+                  <LinkIcon className="w-3 h-3" />
+                  WhatsApp Group Link (Optional)
+                </label>
+                <input
+                  type="text"
+                  maxLength={300}
+                  value={communityWhatsapp}
+                  onChange={e => setCommunityWhatsapp(e.target.value)}
+                  placeholder="https://chat.whatsapp.com/..."
+                  className="w-full bg-white dark:bg-slate-950 text-slate-900 dark:text-white px-4 py-2.5 rounded-xl border border-emerald-200 dark:border-emerald-800/60 focus:outline-none focus:ring-2 focus:ring-emerald-500 text-xs font-medium"
+                />
+              </div>
+            </div>
+          )}
+        </div>
+
         <div className="space-y-4 p-5 bg-slate-50 dark:bg-slate-950/40 rounded-2xl border border-slate-200 dark:border-slate-800">
           <div className="flex items-center gap-3">
             <input 

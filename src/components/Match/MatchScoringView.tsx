@@ -27,11 +27,15 @@ import {
   Clock,
   CheckCircle2,
   RotateCcw,
-  Unlock
+  Unlock,
+  TrendingUp,
+  MessageSquare,
+  Phone
 } from 'lucide-react';
-import { db, OperationType, handleFirestoreError } from '../../lib/firebase';
+import { User as FirebaseUser } from 'firebase/auth';
+import { db, OperationType, handleFirestoreError, isOfflineFirestoreError } from '../../lib/firebase';
 import { Tournament, Match, Team, Player, MatchEvent, MatchEventType, GoalType } from '../../types';
-import { sortPlayersByPosition, isKnockoutMatch } from '../../utils/football';
+import { sortPlayersByPosition, isKnockoutMatch, getPossibleTeamsForMatchSlot, formatPossibleOpponentsLabel } from '../../utils/football';
 import { SoccerIcon, AppLogo, MissedPenaltyIcon } from '../common/Icons';
 import { renderTeamLogo } from '../../utils/avatarUtils';
 import { MatchTimer } from './MatchTimer';
@@ -39,6 +43,9 @@ import { MatchEventLog } from './MatchEventLog';
 import { LineupSetupWizard } from './LineupSetupWizard';
 import { MatchEventModal } from './MatchEventModal';
 import { PenaltyShootoutModal } from './PenaltyShootoutModal';
+import { TeamMatchDetailsStats } from './TeamMatchDetailsStats';
+import { OpponentChatPanel } from '../Tournament/OpponentChatPanel';
+import { useBodyScrollLock } from '../../hooks/useBodyScrollLock';
 
 interface MatchScoringViewProps {
   tournament: Tournament;
@@ -49,6 +56,8 @@ interface MatchScoringViewProps {
   isCreator: boolean;
   notify: (msg: string) => void;
   matches: Match[];
+  user?: FirebaseUser | null;
+  initialSubTab?: 'timeline' | 'details' | 'chat';
   onSelectPlayer?: (player: Player) => void;
   onSelectTeam?: (team: Team) => void;
 }
@@ -62,6 +71,8 @@ export const MatchScoringView: React.FC<MatchScoringViewProps> = ({
   isCreator, 
   notify, 
   matches,
+  user = null,
+  initialSubTab = 'timeline',
   onSelectPlayer,
   onSelectTeam
 }) => {
@@ -88,6 +99,23 @@ export const MatchScoringView: React.FC<MatchScoringViewProps> = ({
   const [tempLineupB, setTempLineupB] = useState<string[]>([]);
   const [tempSubsB, setTempSubsB] = useState<string[]>([]);
   const [setupStep, setSetupStep] = useState<'teamA' | 'teamB' | 'confirm'>('teamA');
+  const isChatEnabled = tournament.chatEnabled !== false;
+  const [matchSubTab, setMatchSubTab] = useState<'timeline' | 'details' | 'chat'>(
+    initialSubTab === 'chat' && !isChatEnabled ? 'timeline' : initialSubTab
+  );
+
+  useEffect(() => {
+    setMatchSubTab(initialSubTab === 'chat' && !isChatEnabled ? 'timeline' : initialSubTab);
+  }, [initialSubTab, match.id, isChatEnabled]);
+
+  useEffect(() => {
+    if (!isChatEnabled && matchSubTab === 'chat') {
+      setMatchSubTab('timeline');
+    }
+  }, [isChatEnabled, matchSubTab]);
+
+  // Prevent background scrolling when any match modal or dialog is open
+  useBodyScrollLock(!!(confirmModal || showEventModal || showFinishConfirm || showLineupConfirm || isPenaltyShootoutMode));
 
   // Helper to remove undefined values before Firestore writes
   const cleanObj = (obj: any) => {
@@ -100,6 +128,16 @@ export const MatchScoringView: React.FC<MatchScoringViewProps> = ({
 
   const isEfootball = tournament.category === 'efootball' || tournament.isEfootball;
 
+  const teamA = teams.find(t => t.id === (liveMatch.teamAId || match.teamAId));
+  const teamB = teams.find(t => t.id === (liveMatch.teamBId || match.teamBId));
+  const bothTeamsReady = !!(liveMatch.teamAId && liveMatch.teamBId && teamA && teamB);
+  const possibleA = !teamA ? getPossibleTeamsForMatchSlot(liveMatch, matches, teams, 'A') : [];
+  const possibleB = !teamB ? getPossibleTeamsForMatchSlot(liveMatch, matches, teams, 'B') : [];
+  const possibleALabel = possibleA.length > 0 ? formatPossibleOpponentsLabel(possibleA) : null;
+  const possibleBLabel = possibleB.length > 0 ? formatPossibleOpponentsLabel(possibleB) : null;
+  const displayTeamAName = teamA?.name || possibleALabel?.compact || liveMatch.placeholderA || 'TBD';
+  const displayTeamBName = teamB?.name || possibleBLabel?.compact || liveMatch.placeholderB || 'TBD';
+
   // Only knockout / playoff matches must produce a winner. League and group-stage matches can
   // end in a draw, even though they carry a matchday `round` such as "Round 1".
   const isKnockoutStage = isKnockoutMatch(tournament, liveMatch);
@@ -108,27 +146,46 @@ export const MatchScoringView: React.FC<MatchScoringViewProps> = ({
 
   const startDirectKickoff = async () => {
     if (!isCreator) return;
+    if (!bothTeamsReady) {
+      notify('Both teams must be confirmed before starting this match.');
+      return;
+    }
+    const hasTimer = !!(tournament.matchDuration && tournament.matchDuration > 0);
     try {
       await updateDoc(doc(db, `tournaments/${tournament.id}/matches/${match.id}`), {
         status: 'live',
-        isTimerRunning: true,
-        timerStartTime: serverTimestamp(),
+        isTimerRunning: hasTimer,
+        timerStartTime: hasTimer ? serverTimestamp() : null,
         elapsedTimeOnPause: 0,
       });
-      notify('🎮 eFootball match started & live!');
+      notify(isEfootball ? '🎮 eFootball match started & live!' : 'Match started & live!');
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `tournaments/${tournament.id}/matches/${match.id}`);
     }
   };
 
   const addTeamGoal = async (teamId: string) => {
-    if (!isCreator) return;
+    if (!isCreator || !bothTeamsReady) return;
     try {
       const matchRef = doc(db, `tournaments/${tournament.id}/matches/${match.id}`);
       const isTeamA = teamId === match.teamAId;
       const matchTime = getMatchTime();
       const currentScore = isTeamA ? liveMatch.scoreA : liveMatch.scoreB;
 
+      // Optimistic instant UI update on scoreboard first
+      setLiveMatch(prev => ({
+        ...prev,
+        [isTeamA ? 'scoreA' : 'scoreB']: currentScore + 1,
+        status: 'live'
+      }));
+
+      // 1. Update Scoreboard first
+      await setDoc(matchRef, {
+        [isTeamA ? 'scoreA' : 'scoreB']: currentScore + 1,
+        status: 'live'
+      }, { merge: true });
+
+      // 2. Then record event in Match Facts
       await addDoc(collection(db, `tournaments/${tournament.id}/matches/${match.id}/events`), cleanObj({
         matchId: match.id,
         tournamentId: tournament.id,
@@ -144,11 +201,6 @@ export const MatchScoringView: React.FC<MatchScoringViewProps> = ({
         createdAt: serverTimestamp(),
       }));
 
-      await setDoc(matchRef, {
-        [isTeamA ? 'scoreA' : 'scoreB']: currentScore + 1,
-        status: 'live'
-      }, { merge: true });
-
       const teamName = isTeamA ? (teamA?.name || 'Team A') : (teamB?.name || 'Team B');
       notify(`⚽ Goal for ${teamName}!`);
     } catch (err) {
@@ -163,16 +215,25 @@ export const MatchScoringView: React.FC<MatchScoringViewProps> = ({
       const currentScore = isTeamA ? liveMatch.scoreA : liveMatch.scoreB;
       if (currentScore <= 0) return;
 
+      const nextScore = Math.max(0, currentScore - 1);
       const matchRef = doc(db, `tournaments/${tournament.id}/matches/${match.id}`);
-      
-      const lastGoal = events.filter(e => e.type === 'goal' && e.teamId === teamId).pop();
+      const lastGoal = events.filter(e => e.type === 'goal' && !e.isPenaltyShootout && e.teamId === teamId).pop();
+
+      // Optimistic instant UI update on scoreboard first
+      setLiveMatch(prev => ({
+        ...prev,
+        [isTeamA ? 'scoreA' : 'scoreB']: nextScore,
+      }));
+
+      // 1. Update Scoreboard first
+      await setDoc(matchRef, {
+        [isTeamA ? 'scoreA' : 'scoreB']: nextScore,
+      }, { merge: true });
+
+      // 2. Then remove event from Match Facts
       if (lastGoal) {
         await deleteDoc(doc(db, `tournaments/${tournament.id}/matches/${match.id}/events/${lastGoal.id}`));
       }
-
-      await setDoc(matchRef, {
-        [isTeamA ? 'scoreA' : 'scoreB']: Math.max(0, currentScore - 1),
-      }, { merge: true });
 
       const teamName = isTeamA ? (teamA?.name || 'Team A') : (teamB?.name || 'Team B');
       notify(`Score reduced for ${teamName}`);
@@ -181,23 +242,25 @@ export const MatchScoringView: React.FC<MatchScoringViewProps> = ({
     }
   };
 
-  const teamA = teams.find(t => t.id === match.teamAId);
-  const teamB = teams.find(t => t.id === match.teamBId);
-
   useEffect(() => {
     const unsubMatch = onSnapshot(doc(db, `tournaments/${tournament.id}/matches/${match.id}`), (s) => {
       if (s.exists()) setLiveMatch({ id: s.id, ...s.data() } as Match);
     }, (err) => {
-      handleFirestoreError(err, OperationType.GET, `tournaments/${tournament.id}/matches/${match.id}`);
+      if (!isOfflineFirestoreError(err)) {
+        handleFirestoreError(err, OperationType.GET, `tournaments/${tournament.id}/matches/${match.id}`);
+      }
     });
 
     const unsubEvents = onSnapshot(collection(db, `tournaments/${tournament.id}/matches/${match.id}/events`), (s) => {
       setEvents(s.docs.map(d => ({ id: d.id, ...d.data() } as MatchEvent)));
     }, (err) => {
-      handleFirestoreError(err, OperationType.GET, `tournaments/${tournament.id}/matches/${match.id}/events`);
+      if (!isOfflineFirestoreError(err)) {
+        handleFirestoreError(err, OperationType.GET, `tournaments/${tournament.id}/matches/${match.id}/events`);
+      }
     });
 
     const fetchPlayers = async () => {
+      if (!match.teamAId || !match.teamBId) return;
       try {
         const qA = query(collection(db, `tournaments/${tournament.id}/teams/${match.teamAId}/players`));
         const qB = query(collection(db, `tournaments/${tournament.id}/teams/${match.teamBId}/players`));
@@ -205,7 +268,9 @@ export const MatchScoringView: React.FC<MatchScoringViewProps> = ({
         setPlayersA(sA.docs.map(d => ({ id: d.id, ...d.data() } as Player)));
         setPlayersB(sB.docs.map(d => ({ id: d.id, ...d.data() } as Player)));
       } catch (err) {
-        handleFirestoreError(err, OperationType.GET, `players`);
+        if (!isOfflineFirestoreError(err)) {
+          handleFirestoreError(err, OperationType.GET, `players`);
+        }
       }
     };
 
@@ -218,6 +283,9 @@ export const MatchScoringView: React.FC<MatchScoringViewProps> = ({
   }, [tournament.id, match.id, match.teamAId, match.teamBId]);
 
   const getMatchTime = () => {
+    if (!tournament.matchDuration || tournament.matchDuration <= 0) {
+      return null;
+    }
     if (!liveMatch.isTimerRunning && (liveMatch.elapsedTimeOnPause === 0 || liveMatch.elapsedTimeOnPause === undefined)) {
       return null;
     }
@@ -246,6 +314,28 @@ export const MatchScoringView: React.FC<MatchScoringViewProps> = ({
       const isPenaltyShootout = metadata?.isPenaltyShootout || false;
       const isNoAssistGoal = metadata?.goalType === 'own_goal' || metadata?.goalType === 'free_kick' || metadata?.goalType === 'penalty';
 
+      // 1. Update Scoreboard first if this event changes the score
+      if (type === 'goal') {
+        const isOwnGoal = metadata?.goalType === 'own_goal';
+        const teamToIncrementIsA = isOwnGoal ? !isTeamA : isTeamA;
+        const field = isPenaltyShootout
+          ? (teamToIncrementIsA ? 'pensA' : 'pensB')
+          : (teamToIncrementIsA ? 'scoreA' : 'scoreB');
+        const nextVal = (liveMatch[field] || 0) + 1;
+
+        setLiveMatch(prev => ({
+          ...prev,
+          [field]: nextVal,
+          status: 'live'
+        }));
+
+        await setDoc(matchRef, {
+          [field]: nextVal,
+          status: 'live'
+        }, { merge: true });
+      }
+
+      // 2. Then record event in Match Facts
       await addDoc(collection(db, `tournaments/${tournament.id}/matches/${match.id}/events`), cleanObj({
         matchId: match.id,
         tournamentId: tournament.id,
@@ -262,24 +352,6 @@ export const MatchScoringView: React.FC<MatchScoringViewProps> = ({
         isPenaltyShootout,
         penaltyResult: metadata?.penaltyResult || null
       }));
-
-      if (type === 'goal') {
-        const isOwnGoal = metadata?.goalType === 'own_goal';
-        const teamToIncrementIsA = isOwnGoal ? !isTeamA : isTeamA;
-        
-        if (isPenaltyShootout) {
-          const field = teamToIncrementIsA ? 'pensA' : 'pensB';
-          await setDoc(matchRef, {
-            [field]: (liveMatch[field] || 0) + 1,
-            status: 'live'
-          }, { merge: true });
-        } else {
-          await setDoc(matchRef, {
-            [teamToIncrementIsA ? 'scoreA' : 'scoreB']: (teamToIncrementIsA ? liveMatch.scoreA : liveMatch.scoreB) + 1,
-            status: 'live'
-          }, { merge: true });
-        }
-      }
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `tournaments/${tournament.id}/matches/${match.id}/events`);
     }
@@ -301,6 +373,7 @@ export const MatchScoringView: React.FC<MatchScoringViewProps> = ({
           const matchRef = doc(db, `tournaments/${tournament.id}/matches/${match.id}`);
           const eventRef = doc(db, `tournaments/${tournament.id}/matches/${match.id}/events/${eventId}`);
 
+          // 1. Update Scoreboard first
           if (eventToDelete.type === 'goal' || (eventToDelete.type === 'penalty_kick' && eventToDelete.penaltyResult === 'goal')) {
             const isTeamA = eventToDelete.teamId === match.teamAId;
             const isOwnGoal = eventToDelete.type === 'goal' && eventToDelete.goalType === 'own_goal';
@@ -308,17 +381,19 @@ export const MatchScoringView: React.FC<MatchScoringViewProps> = ({
             
             if (isPenaltyShootout) {
               const field = isTeamA ? 'pensA' : 'pensB';
-              await updateDoc(matchRef, {
-                [field]: Math.max(0, (liveMatch[field] || 0) - 1)
-              });
+              const nextVal = Math.max(0, (liveMatch[field] || 0) - 1);
+              setLiveMatch(prev => ({ ...prev, [field]: nextVal }));
+              await updateDoc(matchRef, { [field]: nextVal });
             } else {
               const teamToDecrementIsA = isOwnGoal ? !isTeamA : isTeamA;
-              await updateDoc(matchRef, {
-                [teamToDecrementIsA ? 'scoreA' : 'scoreB']: Math.max(0, (teamToDecrementIsA ? liveMatch.scoreA : liveMatch.scoreB) - 1)
-              });
+              const field = teamToDecrementIsA ? 'scoreA' : 'scoreB';
+              const nextVal = Math.max(0, (liveMatch[field] || 0) - 1);
+              setLiveMatch(prev => ({ ...prev, [field]: nextVal }));
+              await updateDoc(matchRef, { [field]: nextVal });
             }
           }
 
+          // 2. Then delete event from Match Facts
           await deleteDoc(eventRef);
           notify('Event deleted and score updated.');
         } catch (err) {
@@ -331,36 +406,77 @@ export const MatchScoringView: React.FC<MatchScoringViewProps> = ({
   };
 
   const addPenaltyKick = async (playerId: string, teamId: string, result: 'goal' | 'miss') => {
-    if (!isCreator) return;
+    if (!isCreator || !bothTeamsReady) return;
     try {
       const matchRef = doc(db, `tournaments/${tournament.id}/matches/${match.id}`);
       const isTeamA = teamId === match.teamAId;
-      const playerRecord = (isTeamA ? playersA : playersB).find(p => p.id === playerId);
+      const playerRecord = !isEfootball && playerId ? (isTeamA ? playersA : playersB).find(p => p.id === playerId) : null;
+      const existingPenaltyCount = events.filter(e => e.type === 'penalty_kick' && e.isPenaltyShootout !== false).length;
+      const nextKickOrder = existingPenaltyCount + 1;
 
+      // 1. Update Scoreboard first when penalty is scored
+      if (result === 'goal') {
+        const field = isTeamA ? 'pensA' : 'pensB';
+        const nextVal = (liveMatch[field] || 0) + 1;
+        setLiveMatch(prev => ({ ...prev, [field]: nextVal, status: 'live' }));
+        await setDoc(matchRef, {
+          [field]: nextVal,
+          status: 'live'
+        }, { merge: true });
+      }
+
+      // 2. Then record kick in Match Facts
       await addDoc(collection(db, `tournaments/${tournament.id}/matches/${match.id}/events`), cleanObj({
         matchId: match.id,
         tournamentId: tournament.id,
         type: 'penalty_kick',
-        playerId,
+        playerId: isEfootball ? null : (playerId || null),
         userId: playerRecord?.userId || null,
         teamId,
-        minute: 0,
+        minute: nextKickOrder,
         timestamp: 'Pens',
         createdAt: serverTimestamp(),
         isPenaltyShootout: true,
         penaltyResult: result
       }));
-
-      if (result === 'goal') {
-        const field = isTeamA ? 'pensA' : 'pensB';
-        await setDoc(matchRef, {
-          [field]: (liveMatch[field] || 0) + 1,
-          status: 'live'
-        }, { merge: true });
-      }
       notify(`Penalty ${result} recorded`);
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `tournaments/${tournament.id}/matches/${match.id}/events`);
+    }
+  };
+
+  const undoLastPenalty = async (teamId: string) => {
+    if (!isCreator) return;
+    try {
+      const teamPens = events
+        .filter(e => e.type === 'penalty_kick' && e.teamId === teamId)
+        .sort((a, b) => {
+          const minA = a.minute || 0;
+          const minB = b.minute || 0;
+          if (minA !== minB && minA > 0 && minB > 0) return minA - minB;
+          const ca = a.createdAt?.toMillis ? a.createdAt.toMillis() : 0;
+          const cb = b.createdAt?.toMillis ? b.createdAt.toMillis() : 0;
+          return ca - cb;
+        });
+      const lastPen = teamPens.pop();
+      if (!lastPen) return;
+
+      // 1. Update Scoreboard first
+      if (lastPen.penaltyResult === 'goal') {
+        const isTeamA = teamId === match.teamAId;
+        const field = isTeamA ? 'pensA' : 'pensB';
+        const nextVal = Math.max(0, (liveMatch[field] || 0) - 1);
+        setLiveMatch(prev => ({ ...prev, [field]: nextVal }));
+        await updateDoc(doc(db, `tournaments/${tournament.id}/matches/${match.id}`), {
+          [field]: nextVal
+        });
+      }
+
+      // 2. Then delete kick from Match Facts
+      await deleteDoc(doc(db, `tournaments/${tournament.id}/matches/${match.id}/events/${lastPen.id}`));
+      notify('Last penalty kick removed');
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `tournaments/${tournament.id}/matches/${match.id}/events`);
     }
   };
 
@@ -847,110 +963,152 @@ export const MatchScoringView: React.FC<MatchScoringViewProps> = ({
   const suggestedPlayer = allPlayers.find(p => p.id === getSuggestedMotM());
 
   return (
-    <motion.div initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -20 }} className="space-y-8 pb-24 max-w-5xl mx-auto">
+    <motion.div initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -20 }} className="space-y-3 pb-24 md:pb-12 max-w-5xl mx-auto">
       {/* Top Navigation Bar */}
-      <div className="flex items-center justify-between bg-white/60 dark:bg-slate-900/60 backdrop-blur-md px-6 py-4 rounded-3xl border border-slate-100 dark:border-slate-800/80 shadow-sm">
-        <button onClick={onBack} className="flex items-center gap-2 text-slate-500 dark:text-slate-400 font-bold hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors uppercase tracking-widest text-[10px]">
-          &larr; Back to Tournament
+      <div className="flex items-center justify-between bg-white/70 dark:bg-slate-900/70 backdrop-blur-md px-3 py-2 sm:px-5 sm:py-2.5 rounded-2xl border border-slate-100 dark:border-slate-800/80 shadow-2xs">
+        <button onClick={onBack} className="flex items-center gap-1.5 text-slate-500 dark:text-slate-400 font-bold hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors uppercase tracking-wider text-[10px] min-h-[36px]">
+          <span aria-hidden="true">&larr;</span>
+          <span className="sm:hidden">Back</span>
+          <span className="hidden sm:inline">Back to Tournament</span>
         </button>
-        <div className="flex items-center gap-2">
-          <AppLogo className="w-6 h-6 rounded-lg shadow-sm" />
-          <span className="font-black text-sm tracking-tighter uppercase italic text-slate-900 dark:text-white">
+        <div className="flex items-center gap-1.5">
+          <AppLogo className="w-5 h-5 rounded-lg shadow-2xs" />
+          <span className="font-black text-xs sm:text-sm tracking-tighter uppercase italic text-slate-900 dark:text-white">
             Kickivo <span className="text-emerald-500">Facts</span>
           </span>
         </div>
       </div>
 
-      {/* Main Scoring Card */}
-      <div className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white rounded-[40px] p-6 md:p-10 shadow-[0_30px_100px_rgba(0,0,0,0.06)] relative overflow-hidden border border-black/5 dark:border-slate-800/80">
-        <div className="absolute top-0 left-0 w-full h-1 bg-emerald-500" />
-        <div className="flex flex-col items-center gap-8 relative z-10">
+      {/* Main Match Header & Scoring Card */}
+      <div className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white rounded-3xl p-3.5 sm:p-5 md:p-6 shadow-xs relative overflow-hidden border border-black/5 dark:border-slate-800/80">
+        <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-emerald-500 via-emerald-400 to-blue-500" />
+        <div className="flex flex-col items-center gap-3 sm:gap-4 relative z-10">
           
-          {/* Match Status Badge */}
-          <div className="flex justify-center mt-2">
-            <div className={`px-4 py-1.5 rounded-full text-[10px] font-black uppercase tracking-[0.2em] transition-all duration-500 border ${
+          {/* Round & Match Status Row */}
+          <div className="flex items-center justify-center gap-2 flex-wrap">
+            {liveMatch.round && (
+              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                {liveMatch.round}
+              </span>
+            )}
+            <div className={`px-2.5 py-0.5 rounded-full text-[9.5px] font-black uppercase tracking-[0.18em] transition-all duration-500 border ${
               liveMatch.status === 'live' 
-                ? 'bg-emerald-550/5 dark:bg-emerald-950/20 border-emerald-200/60 dark:border-emerald-800/40 text-emerald-600 dark:text-emerald-400 animate-pulse' 
+                ? 'bg-emerald-500/10 border-emerald-200/70 dark:border-emerald-800/50 text-emerald-600 dark:text-emerald-400 animate-pulse' 
                 : liveMatch.status === 'finished' 
-                  ? 'bg-slate-50 dark:bg-slate-950/40 border-slate-200/60 dark:border-slate-800 text-slate-500 dark:text-slate-400' 
-                  : 'bg-slate-50/50 dark:bg-slate-950/20 text-slate-400 dark:text-slate-500 border-slate-200/40 dark:border-slate-800/40'
+                  ? 'bg-slate-100 dark:bg-slate-800/80 border-slate-200/70 dark:border-slate-700 text-slate-600 dark:text-slate-300' 
+                  : 'bg-blue-50 dark:bg-blue-950/30 text-blue-600 dark:text-blue-400 border-blue-200/60 dark:border-blue-800/50'
             }`}>
               {liveMatch.status === 'live' 
-                ? (milestonesValues.hasET ? 'Extra Time' : 'Match Live') 
+                ? (milestonesValues.hasET ? 'Extra Time' : 'Live') 
                 : liveMatch.status === 'finished' 
                   ? (milestonesValues.hasPens ? 'PEN' : milestonesValues.hasET ? 'AET' : 'FT') 
                   : 'Scheduled'}
             </div>
           </div>
 
-          {/* Primary Score Board Container */}
-          <div className="grid grid-cols-3 items-center w-full max-w-4xl mx-auto gap-2 md:gap-8 py-4">
+          {/* Primary Score Board Container (Balanced Left/Center/Right) */}
+          <div className="grid grid-cols-[1fr_auto_1fr] items-center w-full max-w-4xl mx-auto gap-2 sm:gap-4">
             {/* Team A */}
             <div 
               onClick={() => { if (teamA && onSelectTeam) onSelectTeam(teamA); }}
-              className={`flex flex-col items-center text-center justify-center ${teamA && onSelectTeam ? 'cursor-pointer hover:opacity-85 group' : ''}`}
+              className={`flex flex-col items-center text-center justify-center min-w-0 ${teamA && onSelectTeam ? 'cursor-pointer hover:opacity-85 group' : ''}`}
             >
-               <div className="w-16 h-16 md:w-28 md:h-28 bg-slate-50 dark:bg-slate-950/40 rounded-2xl md:rounded-[36px] flex items-center justify-center border border-slate-100 dark:border-slate-800/80 shadow-[inset_1px_1px_3px_rgba(0,0,0,0.05),2px_4px_12px_rgba(0,0,0,0.04)] dark:shadow-none shrink-0 hover:scale-[1.03] transition-all duration-300">
-                  {renderTeamLogo(teamA?.logoURL, teamA?.name || '', "w-10 h-10 md:w-18 md:h-18 object-contain filter drop-shadow-md")}
+               <div className="w-12 h-12 sm:w-14 sm:h-14 md:w-20 md:h-20 bg-slate-50 dark:bg-slate-950/50 rounded-2xl flex items-center justify-center border border-slate-100 dark:border-slate-800/80 shadow-2xs shrink-0 hover:scale-[1.03] transition-all duration-300">
+                  {teamA ? (
+                    renderTeamLogo(teamA.logoURL, teamA.name, "w-7 h-7 sm:w-9 sm:h-9 md:w-13 md:h-13 object-contain")
+                  ) : possibleALabel ? (
+                    <span className="text-lg sm:text-xl font-black text-amber-500">⚔</span>
+                  ) : (
+                    renderTeamLogo(undefined, displayTeamAName, "w-7 h-7 sm:w-9 sm:h-9 md:w-13 md:h-13 object-contain")
+                  )}
                </div>
                <h2 
-                 title={teamA?.name}
-                 className={`text-[11px] md:text-lg font-black tracking-tight uppercase truncate max-w-[110px] md:max-w-none mt-3 leading-tight ${liveMatch.status === 'finished' && liveMatch.scoreA > liveMatch.scoreB ? 'text-emerald-500' : 'text-slate-900 dark:text-white'} ${teamA && onSelectTeam ? 'group-hover:text-emerald-500 dark:group-hover:text-emerald-400 group-hover:underline' : ''}`}
+                 title={possibleALabel ? `Possible: ${possibleALabel.full}` : displayTeamAName}
+                 className={`text-[11px] sm:text-xs md:text-base font-black tracking-tight uppercase line-clamp-2 break-words mt-1.5 sm:mt-2 leading-tight px-1 ${liveMatch.status === 'finished' && liveMatch.scoreA > liveMatch.scoreB ? 'text-emerald-600 dark:text-emerald-400' : !teamA && possibleALabel ? 'text-amber-600 dark:text-amber-400' : 'text-slate-900 dark:text-white'} ${teamA && onSelectTeam ? 'group-hover:text-emerald-500 dark:group-hover:text-emerald-400 group-hover:underline' : ''}`}
                >
-                 {teamA?.name}
+                 {displayTeamAName}
                </h2>
+               {isEfootball && teamA?.teamNumber && (
+                 <span className="mt-0.5 inline-flex items-center gap-1 text-[10px] font-mono font-bold text-slate-500 dark:text-slate-400 tabular-nums max-w-[115px] md:max-w-[180px] truncate">
+                   <Phone className="w-2.5 h-2.5 text-emerald-500 shrink-0" />
+                   <span className="truncate">{teamA.teamNumber}</span>
+                 </span>
+               )}
             </div>
 
-            {/* Score Center (Primary Visual Focus) */}
-            <div className="flex flex-col items-center justify-center">
-              <div className="bg-gradient-to-b from-slate-50 to-slate-100/50 dark:from-slate-950 dark:to-slate-950/50 px-5 py-3 md:px-10 md:py-6 rounded-2xl md:rounded-[32px] border border-slate-200/60 dark:border-slate-800 shadow-[3px_6px_16px_rgba(0,0,0,0.03),inset_0px_1px_0px_rgba(255,255,255,0.8)] dark:shadow-none flex items-center gap-3 md:gap-6">
-                <div className="flex flex-col items-center">
-                  <motion.span 
-                    key={`scoreA-${liveMatch.scoreA}`}
-                    initial={{ scale: 1 }}
-                    animate={{ scale: [1, 1.25, 1] }}
-                    transition={{ duration: 0.35, ease: "easeInOut" }}
-                    className={`text-3xl md:text-6xl font-black tabular-nums tracking-tighter block ${liveMatch.status === 'finished' && liveMatch.scoreA > liveMatch.scoreB ? 'text-emerald-500' : 'text-slate-900 dark:text-white'}`}
-                  >
-                    {liveMatch.scoreA}
-                  </motion.span>
-                  {(liveMatch.pensA !== undefined || liveMatch.pensB !== undefined) && <span className="text-[9px] md:text-xs font-black text-amber-500 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/20 px-2 py-0.5 rounded-full mt-1 border border-amber-100/35 dark:border-amber-900/30">({liveMatch.pensA || 0})</span>}
+            {/* Score / Kickoff Center (Primary Visual Focus) */}
+            <div className="flex flex-col items-center justify-center shrink-0">
+              {liveMatch.status === 'scheduled' && liveMatch.kickoff ? (
+                <div className="bg-slate-50 dark:bg-slate-950/70 px-3.5 py-2 sm:px-5 sm:py-2.5 rounded-2xl border border-slate-200/70 dark:border-slate-800 text-center">
+                  <span className="block text-base sm:text-xl font-black tabular-nums tracking-tight text-slate-900 dark:text-white leading-tight">
+                    {liveMatch.kickoff.toDate().toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}
+                  </span>
+                  <span className="block text-[10px] font-semibold text-slate-500 dark:text-slate-400 mt-0.5 whitespace-nowrap">
+                    {liveMatch.kickoff.toDate().toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}
+                  </span>
                 </div>
-                <span className="text-xl md:text-3xl font-extrabold text-slate-300 dark:text-slate-700">:</span>
-                <div className="flex flex-col items-center">
-                  <motion.span 
-                    key={`scoreB-${liveMatch.scoreB}`}
-                    initial={{ scale: 1 }}
-                    animate={{ scale: [1, 1.25, 1] }}
-                    transition={{ duration: 0.35, ease: "easeInOut" }}
-                    className={`text-3xl md:text-6xl font-black tabular-nums tracking-tighter block ${liveMatch.status === 'finished' && liveMatch.scoreB > liveMatch.scoreA ? 'text-emerald-500' : 'text-slate-900 dark:text-white'}`}
-                  >
-                    {liveMatch.scoreB}
-                  </motion.span>
-                  {(liveMatch.pensA !== undefined || liveMatch.pensB !== undefined) && <span className="text-[9px] md:text-xs font-black text-amber-500 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/20 px-2 py-0.5 rounded-full mt-1 border border-amber-100/35 dark:border-amber-900/30">({liveMatch.pensB || 0})</span>}
+              ) : (
+                <div className="bg-gradient-to-b from-slate-50 to-slate-100/70 dark:from-slate-950 dark:to-slate-950/50 px-3.5 py-2 sm:px-5 sm:py-2.5 md:px-7 md:py-3 rounded-2xl border border-slate-200/60 dark:border-slate-800 shadow-2xs flex items-center gap-2.5 sm:gap-4">
+                  <div className="flex flex-col items-center">
+                    <motion.span 
+                      key={`scoreA-${liveMatch.scoreA}`}
+                      initial={{ scale: 1 }}
+                      animate={{ scale: [1, 1.2, 1] }}
+                      transition={{ duration: 0.35, ease: "easeInOut" }}
+                      className={`text-2xl sm:text-3xl md:text-5xl font-black tabular-nums tracking-tighter block ${liveMatch.status === 'finished' && liveMatch.scoreA > liveMatch.scoreB ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-900 dark:text-white'}`}
+                    >
+                      {liveMatch.scoreA}
+                    </motion.span>
+                    {(liveMatch.pensA !== undefined || liveMatch.pensB !== undefined) && <span className="text-[9px] md:text-xs font-black text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/30 px-1.5 py-0.5 rounded-full mt-0.5 border border-amber-200/50 dark:border-amber-900/40 tabular-nums">({liveMatch.pensA || 0})</span>}
+                  </div>
+                  <span className="text-lg sm:text-xl md:text-2xl font-extrabold text-slate-300 dark:text-slate-700">-</span>
+                  <div className="flex flex-col items-center">
+                    <motion.span 
+                      key={`scoreB-${liveMatch.scoreB}`}
+                      initial={{ scale: 1 }}
+                      animate={{ scale: [1, 1.2, 1] }}
+                      transition={{ duration: 0.35, ease: "easeInOut" }}
+                      className={`text-2xl sm:text-3xl md:text-5xl font-black tabular-nums tracking-tighter block ${liveMatch.status === 'finished' && liveMatch.scoreB > liveMatch.scoreA ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-900 dark:text-white'}`}
+                    >
+                      {liveMatch.scoreB}
+                    </motion.span>
+                    {(liveMatch.pensA !== undefined || liveMatch.pensB !== undefined) && <span className="text-[9px] md:text-xs font-black text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/30 px-1.5 py-0.5 rounded-full mt-0.5 border border-amber-200/50 dark:border-amber-900/40 tabular-nums">({liveMatch.pensB || 0})</span>}
+                  </div>
                 </div>
-              </div>
+              )}
             </div>
 
             {/* Team B */}
             <div 
               onClick={() => { if (teamB && onSelectTeam) onSelectTeam(teamB); }}
-              className={`flex flex-col items-center text-center justify-center ${teamB && onSelectTeam ? 'cursor-pointer hover:opacity-85 group' : ''}`}
+              className={`flex flex-col items-center text-center justify-center min-w-0 ${teamB && onSelectTeam ? 'cursor-pointer hover:opacity-85 group' : ''}`}
             >
-               <div className="w-16 h-16 md:w-28 md:h-28 bg-slate-50 dark:bg-slate-950/40 rounded-2xl md:rounded-[36px] flex items-center justify-center border border-slate-100 dark:border-slate-800/80 shadow-[inset_1px_1px_3px_rgba(0,0,0,0.05),2px_4px_12px_rgba(0,0,0,0.04)] dark:shadow-none shrink-0 hover:scale-[1.03] transition-all duration-300">
-                  {renderTeamLogo(teamB?.logoURL, teamB?.name || '', "w-10 h-10 md:w-18 md:h-18 object-contain filter drop-shadow-md")}
+               <div className="w-12 h-12 sm:w-14 sm:h-14 md:w-20 md:h-20 bg-slate-50 dark:bg-slate-950/50 rounded-2xl flex items-center justify-center border border-slate-100 dark:border-slate-800/80 shadow-2xs shrink-0 hover:scale-[1.03] transition-all duration-300">
+                  {teamB ? (
+                    renderTeamLogo(teamB.logoURL, teamB.name, "w-7 h-7 sm:w-9 sm:h-9 md:w-13 md:h-13 object-contain")
+                  ) : possibleBLabel ? (
+                    <span className="text-lg sm:text-xl font-black text-amber-500">⚔</span>
+                  ) : (
+                    renderTeamLogo(undefined, displayTeamBName, "w-7 h-7 sm:w-9 sm:h-9 md:w-13 md:h-13 object-contain")
+                  )}
                </div>
                <h2 
-                 title={teamB?.name}
-                 className={`text-[11px] md:text-lg font-black tracking-tight uppercase truncate max-w-[110px] md:max-w-none mt-3 leading-tight ${liveMatch.status === 'finished' && liveMatch.scoreB > liveMatch.scoreA ? 'text-emerald-500' : 'text-slate-900 dark:text-white'} ${teamB && onSelectTeam ? 'group-hover:text-emerald-500 dark:group-hover:text-emerald-400 group-hover:underline' : ''}`}
+                 title={possibleBLabel ? `Possible: ${possibleBLabel.full}` : displayTeamBName}
+                 className={`text-[11px] sm:text-xs md:text-base font-black tracking-tight uppercase line-clamp-2 break-words mt-1.5 sm:mt-2 leading-tight px-1 ${liveMatch.status === 'finished' && liveMatch.scoreB > liveMatch.scoreA ? 'text-emerald-600 dark:text-emerald-400' : !teamB && possibleBLabel ? 'text-amber-600 dark:text-amber-400' : 'text-slate-900 dark:text-white'} ${teamB && onSelectTeam ? 'group-hover:text-emerald-500 dark:group-hover:text-emerald-400 group-hover:underline' : ''}`}
                >
-                 {teamB?.name}
+                 {displayTeamBName}
                </h2>
+               {isEfootball && teamB?.teamNumber && (
+                 <span className="mt-0.5 inline-flex items-center gap-1 text-[10px] font-mono font-bold text-slate-500 dark:text-slate-400 tabular-nums max-w-[115px] md:max-w-[180px] truncate">
+                   <Phone className="w-2.5 h-2.5 text-emerald-500 shrink-0" />
+                   <span className="truncate">{teamB.teamNumber}</span>
+                 </span>
+               )}
             </div>
           </div>
 
           {/* Timer panel BELOW score and team names */}
-          {liveMatch.status === 'live' && (
+          {liveMatch.status === 'live' && !!tournament.matchDuration && tournament.matchDuration > 0 && (
             <div className="flex flex-col items-center justify-center w-full max-w-sm">
               <MatchTimer 
                 match={liveMatch} 
@@ -969,12 +1127,14 @@ export const MatchScoringView: React.FC<MatchScoringViewProps> = ({
                 </span>
                 {liveMatch.status === 'scheduled' && (
                   <span className="text-[8px] bg-amber-50 dark:bg-amber-950/20 text-amber-600 dark:text-amber-400 border border-amber-200/50 dark:border-amber-900/30 px-2.5 py-0.5 rounded-full font-bold uppercase tracking-wider animate-pulse">
-                    Locked before kickoff
+                    {bothTeamsReady ? 'Locked before kickoff' : 'Waiting for both teams to qualify'}
                   </span>
                 )}
                 {isEfootball && liveMatch.status !== 'scheduled' && (
                   <span className="text-[9px] text-slate-400 dark:text-slate-500 font-medium">
-                    Tap + Goal to record team goals directly. No player rosters required!
+                    {milestonesValues.hasET
+                      ? 'Extra Time Active — Tap + Goal to record team goals directly (no squad needed).'
+                      : 'Tap + Goal to record team goals directly. No player rosters required!'}
                   </span>
                 )}
               </div>
@@ -1158,46 +1318,141 @@ export const MatchScoringView: React.FC<MatchScoringViewProps> = ({
           )}
         </div>
 
-        {/* Match Timeline section */}
-        <MatchEventLog 
-          events={events} 
-          teamA={teamA} 
-          teamB={teamB} 
-          playersA={playersA} 
-          playersB={playersB} 
-          isCreator={isCreator} 
-          onUndo={undoEvent}
-          match={liveMatch}
-          onSelectPlayer={onSelectPlayer}
-        />
+        {/* Sub-tab navigation between Timeline, Match Details & Team Chat */}
+        <div className="flex flex-wrap justify-center bg-slate-100 dark:bg-slate-900/90 p-1 rounded-2xl border border-slate-200/80 dark:border-slate-800 w-fit mx-auto my-3 shadow-2xs gap-0.5">
+          <button
+            type="button"
+            onClick={() => setMatchSubTab('timeline')}
+            className={`px-3.5 py-1.5 rounded-xl text-[10px] md:text-[11px] font-black uppercase tracking-wider transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 ${
+              matchSubTab === 'timeline'
+                ? 'bg-white dark:bg-slate-800 text-emerald-600 dark:text-emerald-400 shadow-xs'
+                : 'text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200'
+            }`}
+          >
+            <Clock className="w-3 h-3" />
+            <span>Events & Timeline</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setMatchSubTab('details')}
+            className={`px-3.5 py-1.5 rounded-xl text-[10px] md:text-[11px] font-black uppercase tracking-wider transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 ${
+              matchSubTab === 'details'
+                ? 'bg-white dark:bg-slate-800 text-emerald-600 dark:text-emerald-400 shadow-xs'
+                : 'text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200'
+            }`}
+          >
+            <TrendingUp className="w-3 h-3" />
+            <span>Match Details & Form</span>
+          </button>
+          {isChatEnabled && (
+            <button
+              type="button"
+              onClick={() => setMatchSubTab('chat')}
+              className={`px-3.5 py-1.5 rounded-xl text-[10px] md:text-[11px] font-black uppercase tracking-wider transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 ${
+                matchSubTab === 'chat'
+                  ? 'bg-white dark:bg-slate-800 text-emerald-600 dark:text-emerald-400 shadow-xs'
+                  : 'text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200'
+              }`}
+            >
+              <MessageSquare className="w-3 h-3" />
+              <span>Team Chat</span>
+            </button>
+          )}
+        </div>
+
+        {matchSubTab === 'timeline' ? (
+          <MatchEventLog 
+            events={events} 
+            teamA={teamA} 
+            teamB={teamB} 
+            playersA={playersA} 
+            playersB={playersB} 
+            isCreator={isCreator} 
+            onUndo={undoEvent}
+            match={liveMatch}
+            onSelectPlayer={onSelectPlayer}
+          />
+        ) : matchSubTab === 'details' || !isChatEnabled ? (
+          <TeamMatchDetailsStats
+            teamA={teamA}
+            teamB={teamB}
+            currentMatch={liveMatch}
+            allMatches={matches}
+            allTeams={teams}
+            tournament={tournament}
+            onSelectMatch={(m) => setLiveMatch(m)}
+            onSelectTeam={onSelectTeam}
+          />
+        ) : bothTeamsReady && teamA && teamB ? (
+          <OpponentChatPanel
+            tournament={tournament}
+            teamA={teamA}
+            teamB={teamB}
+            matches={matches}
+            user={user}
+            canManage={isCreator}
+            notify={notify}
+          />
+        ) : (
+          <div className="max-w-2xl mx-auto p-6 rounded-2xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 text-center space-y-2">
+            <MessageSquare className="w-7 h-7 text-slate-300 dark:text-slate-600 mx-auto" />
+            <p className="text-sm font-black text-slate-700 dark:text-slate-200">Teams Pending Qualification</p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Opponent team chat becomes available once both teams for this fixture are confirmed.
+            </p>
+          </div>
+        )}
 
         {/* Milestone & State Controls (Cta at bottom of the panel) */}
         {isCreator && liveMatch.status !== 'finished' && (
-          <div className="max-w-4xl mx-auto flex flex-col items-center gap-6 py-8 border-t border-slate-50 dark:border-slate-800/80 mt-12">
+          <div className="max-w-4xl mx-auto flex flex-col items-center gap-4 py-4 border-t border-slate-100 dark:border-slate-800/80 mt-6">
             <div className="w-full max-w-sm">
               {liveMatch.status === 'scheduled' ? (
-                <button 
-                  onClick={() => {
-                    if (isEfootball) {
-                      startDirectKickoff();
-                    } else {
-                      setShowLineupConfirm(true);
-                    }
-                  }}
-                  className="group relative w-full overflow-hidden px-6 py-3.5 bg-emerald-500 text-white rounded-[24px] font-black text-[9px] uppercase tracking-[0.4em] shadow-2xl shadow-emerald-500/20 hover:scale-[1.02] active:scale-95 transition-all flex items-center justify-center gap-4"
-                >
-                  <div className="absolute inset-0 bg-gradient-to-tr from-emerald-500 to-emerald-400" />
-                  <div className="relative w-8 h-8 bg-white/20 backdrop-blur-md rounded-xl flex items-center justify-center group-hover:rotate-12 transition-transform shadow-xl border border-white/30">
-                    <Zap className="w-4 h-4 fill-white text-white" />
-                  </div>
-                  <span className="relative z-10">{isEfootball ? 'Start eFootball Match' : 'Kick Off Match'}</span>
-                </button>
+                <div className="space-y-2 text-center">
+                  <button 
+                    type="button"
+                    disabled={!bothTeamsReady}
+                    onClick={() => {
+                      if (!bothTeamsReady) {
+                        notify('Both teams must be decided before starting this match.');
+                        return;
+                      }
+                      if (isEfootball) {
+                        startDirectKickoff();
+                      } else {
+                        setShowLineupConfirm(true);
+                      }
+                    }}
+                    className={`group relative w-full overflow-hidden px-5 py-2.5 bg-emerald-500 text-white rounded-2xl font-black text-[9px] uppercase tracking-[0.4em] shadow-lg shadow-emerald-500/20 transition-all flex items-center justify-center gap-3 ${
+                      !bothTeamsReady
+                        ? 'opacity-45 cursor-not-allowed'
+                        : 'hover:scale-[1.02] active:scale-95 cursor-pointer'
+                    }`}
+                  >
+                    <div className="absolute inset-0 bg-gradient-to-tr from-emerald-500 to-emerald-400" />
+                    <div className="relative w-7 h-7 bg-white/20 backdrop-blur-md rounded-lg flex items-center justify-center group-hover:rotate-12 transition-transform shadow-md border border-white/30">
+                      <Zap className="w-3.5 h-3.5 fill-white text-white" />
+                    </div>
+                    <span className="relative z-10">
+                      {!bothTeamsReady
+                        ? 'Awaiting Qualifying Teams'
+                        : isEfootball
+                          ? 'Start eFootball Match'
+                          : 'Kick Off Match'}
+                    </span>
+                  </button>
+                  {!bothTeamsReady && (
+                    <p className="text-[10px] font-bold text-amber-600 dark:text-amber-400">
+                      Both teams must qualify before this match can be started.
+                    </p>
+                  )}
+                </div>
               ) : (
-                <div className="grid grid-cols-1 gap-4">
+                <div className="grid grid-cols-1 gap-3">
                   {!milestonesValues.hasHT && (
                     <button 
                       onClick={() => addMilestone('half_time')} 
-                      className="group relative w-full overflow-hidden px-6 py-3.5 bg-emerald-500 text-white rounded-[24px] font-black text-[9px] uppercase tracking-[0.4em] shadow-2xl shadow-emerald-500/10 hover:scale-[1.02] active:scale-95 transition-all flex items-center justify-center gap-4"
+                      className="group relative w-full overflow-hidden px-5 py-2.5 bg-emerald-500 text-white rounded-2xl font-black text-[9px] uppercase tracking-[0.4em] shadow-lg shadow-emerald-500/10 hover:scale-[1.02] active:scale-95 transition-all flex items-center justify-center gap-3"
                     >
                       <div className="absolute inset-0 bg-gradient-to-tr from-emerald-500 to-emerald-400" />
                       <div className="relative w-8 h-8 bg-white/20 backdrop-blur-md rounded-xl flex items-center justify-center group-hover:rotate-12 transition-transform shadow-xl border border-white/30">
@@ -1248,63 +1503,77 @@ export const MatchScoringView: React.FC<MatchScoringViewProps> = ({
           </div>
         )}
 
-        {liveMatch.status === 'finished' && (
-          <div className="mt-16 max-w-4xl mx-auto border-t border-slate-101 dark:border-slate-800 pt-16 space-y-16">
-            <div className="flex flex-col items-center text-center space-y-10">
-              <div className="flex items-center gap-4">
-                <div className="h-px w-12 bg-slate-100 dark:bg-slate-800" />
-                <h3 className="text-[10px] font-bold uppercase tracking-[0.3em] text-slate-400 dark:text-slate-500">Match Facts</h3>
-                <div className="h-px w-12 bg-slate-100 dark:bg-slate-800" />
+        {liveMatch.status === 'finished' && (!isEfootball || matchSubTab !== 'details' || isCreator) && (
+          <div className="mt-5 max-w-4xl mx-auto border-t border-slate-100 dark:border-slate-800 pt-5 space-y-5">
+            <div className="flex flex-col items-center text-center space-y-5">
+              <div className="flex items-center gap-3">
+                <div className="h-px w-10 bg-slate-200 dark:bg-slate-800" />
+                <h3 className="text-[10px] font-bold uppercase tracking-[0.28em] text-slate-400 dark:text-slate-500">Match Facts</h3>
+                <div className="h-px w-10 bg-slate-200 dark:bg-slate-800" />
               </div>
 
-              <div className="w-full">
-                {/* Statistics Grid Removed as per user request */}
-              </div>
-
-              <div className="flex flex-col items-center gap-6">
-                <div className="flex items-center gap-4">
-                  <div className="h-px w-8 bg-amber-200" />
-                  <div className="flex items-center gap-2">
-                    <Star className="w-5 h-5 text-amber-500 fill-amber-500" />
-                    <h3 className="text-xs font-bold uppercase tracking-[0.2em] text-amber-600">Man of the Match</h3>
+              {!isEfootball && (
+                <div className="flex flex-col items-center gap-6">
+                  <div className="flex items-center gap-4">
+                    <div className="h-px w-8 bg-amber-200" />
+                    <div className="flex items-center gap-2">
+                      <Star className="w-5 h-5 text-amber-500 fill-amber-500" />
+                      <h3 className="text-xs font-bold uppercase tracking-[0.2em] text-amber-600">Man of the Match</h3>
+                    </div>
+                    <div className="h-px w-8 bg-amber-200" />
                   </div>
-                  <div className="h-px w-8 bg-amber-200" />
-                </div>
-                {manOfTheMatch ? (
-                 <div className="bg-amber-50 dark:bg-amber-950/20 rounded-[40px] p-10 flex flex-col items-center gap-2 shadow-xl shadow-amber-500/10 min-w-[320px] relative overflow-hidden">
-                   <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-transparent via-amber-300 to-transparent opacity-50" />
-                   
-                   <div className="flex items-center gap-2 mb-2">
-                     <div className="w-8 h-8 rounded-xl bg-white dark:bg-slate-900 flex items-center justify-center shadow-md border border-amber-100/50 dark:border-amber-900/40">
-                       <Zap className="w-4 h-4 text-amber-500 fill-amber-500" />
+                  {manOfTheMatch ? (
+                   <div className="bg-amber-50 dark:bg-amber-950/20 rounded-[40px] p-10 flex flex-col items-center gap-2 shadow-xl shadow-amber-500/10 min-w-[320px] relative overflow-hidden">
+                     <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-transparent via-amber-300 to-transparent opacity-50" />
+                     
+                     <div className="flex items-center gap-2 mb-2">
+                       <div className="w-8 h-8 rounded-xl bg-white dark:bg-slate-900 flex items-center justify-center shadow-md border border-amber-100/50 dark:border-amber-900/40">
+                         <Zap className="w-4 h-4 text-amber-500 fill-amber-500" />
+                       </div>
+                       <span className="text-xs font-black text-amber-500/30 tracking-widest">#{manOfTheMatch.number || '--'}</span>
                      </div>
-                     <span className="text-xs font-black text-amber-500/30 tracking-widest">#{manOfTheMatch.number || '--'}</span>
-                   </div>
 
-                   <h4 className="text-2xl font-black italic text-slate-900 dark:text-amber-100 tracking-tight uppercase leading-none">{manOfTheMatch.name}</h4>
-                   <p className="text-[10px] font-black uppercase tracking-[0.3em] text-amber-600/50 pb-4">{teams.find(t => t.id === manOfTheMatch.teamId)?.name}</p>
-                   
-                   <div className="flex items-center gap-2 bg-white/60 dark:bg-slate-900/60 backdrop-blur-sm px-4 py-2 rounded-full border border-amber-200/50 dark:border-amber-900/40 shadow-sm">
-                     <Star className="w-3 h-3 text-amber-500 fill-amber-500" />
-                     <span className="text-[9px] font-black text-amber-600 uppercase tracking-widest leading-none">Man of the Match</span>
-                   </div>
+                     <h4 className="text-2xl font-black italic text-slate-900 dark:text-amber-100 tracking-tight uppercase leading-none">{manOfTheMatch.name}</h4>
+                     <p className="text-[10px] font-black uppercase tracking-[0.3em] text-amber-600/50 pb-4">{teams.find(t => t.id === manOfTheMatch.teamId)?.name}</p>
+                     
+                     <div className="flex items-center gap-2 bg-white/60 dark:bg-slate-900/60 backdrop-blur-sm px-4 py-2 rounded-full border border-amber-200/50 dark:border-amber-900/40 shadow-sm">
+                       <Star className="w-3 h-3 text-amber-500 fill-amber-500" />
+                       <span className="text-[9px] font-black text-amber-600 uppercase tracking-widest leading-none">Man of the Match</span>
+                     </div>
 
-                   {isCreator && (
-                     <button 
-                       onClick={() => updateDoc(doc(db, `tournaments/${tournament.id}/matches/${match.id}`), { manOfTheMatchId: '' })} 
-                       className="mt-8 text-[9px] font-black text-amber-600/30 hover:text-red-500 uppercase tracking-[0.3em] transition-colors"
-                     >
-                       Change Result
-                     </button>
-                   )}
-                 </div>
-               ) : isCreator ? (
-                <div className="w-full space-y-4">
-                  {suggestedPlayer && <div className="bg-emerald-50 dark:bg-emerald-950/20 border border-emerald-100 dark:border-emerald-900/30 rounded-2xl p-4 flex items-center justify-between"><div className="text-left"><p className="text-[9px] font-black text-emerald-600 uppercase tracking-widest">Suggested</p><p className="font-bold text-slate-900 dark:text-white">{suggestedPlayer.name}</p></div><button onClick={() => updateDoc(doc(db, `tournaments/${tournament.id}/matches/${match.id}`), { manOfTheMatchId: suggestedPlayer.id })} className="bg-emerald-500 text-white px-4 py-2 rounded-full text-xs font-black shadow-lg shadow-emerald-500/20">Confirm</button></div>}
-                  <select className="w-full bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white px-5 py-4 rounded-2xl border border-slate-200 dark:border-slate-800 font-bold" onChange={(e) => e.target.value && updateDoc(doc(db, `tournaments/${tournament.id}/matches/${match.id}`), { manOfTheMatchId: e.target.value })} defaultValue=""><option value="" disabled className="dark:bg-slate-900">Choose a player...</option><optgroup label={teamA?.name} className="dark:bg-slate-900">{sortPlayersByPosition(playersA).map(p => <option key={p.id} value={p.id} className="dark:bg-slate-900">{p.name} (#{p.number})</option>)}</optgroup><optgroup label={teamB?.name} className="dark:bg-slate-900">{sortPlayersByPosition(playersB).map(p => <option key={p.id} value={p.id} className="dark:bg-slate-900">{p.name} (#{p.number})</option>)}</optgroup></select>
+                     {isCreator && (
+                       <button 
+                         onClick={() => updateDoc(doc(db, `tournaments/${tournament.id}/matches/${match.id}`), { manOfTheMatchId: '' })} 
+                         className="mt-8 text-[9px] font-black text-amber-600/30 hover:text-red-500 uppercase tracking-[0.3em] transition-colors"
+                       >
+                         Change Result
+                       </button>
+                     )}
+                   </div>
+                 ) : isCreator ? (
+                  <div className="w-full space-y-4">
+                    {suggestedPlayer && <div className="bg-emerald-50 dark:bg-emerald-950/20 border border-emerald-100 dark:border-emerald-900/30 rounded-2xl p-4 flex items-center justify-between"><div className="text-left"><p className="text-[9px] font-black text-emerald-600 uppercase tracking-widest">Suggested</p><p className="font-bold text-slate-900 dark:text-white">{suggestedPlayer.name}</p></div><button onClick={() => updateDoc(doc(db, `tournaments/${tournament.id}/matches/${match.id}`), { manOfTheMatchId: suggestedPlayer.id })} className="bg-emerald-500 text-white px-4 py-2 rounded-full text-xs font-black shadow-lg shadow-emerald-500/20">Confirm</button></div>}
+                    <select className="w-full bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white px-5 py-4 rounded-2xl border border-slate-200 dark:border-slate-800 font-bold" onChange={(e) => e.target.value && updateDoc(doc(db, `tournaments/${tournament.id}/matches/${match.id}`), { manOfTheMatchId: e.target.value })} defaultValue=""><option value="" disabled className="dark:bg-slate-900">Choose a player...</option><optgroup label={teamA?.name} className="dark:bg-slate-900">{sortPlayersByPosition(playersA).map(p => <option key={p.id} value={p.id} className="dark:bg-slate-900">{p.name} (#{p.number})</option>)}</optgroup><optgroup label={teamB?.name} className="dark:bg-slate-900">{sortPlayersByPosition(playersB).map(p => <option key={p.id} value={p.id} className="dark:bg-slate-900">{p.name} (#{p.number})</option>)}</optgroup></select>
+                  </div>
+                ) : <p className="text-slate-300 font-bold italic text-sm">Not yet awarded</p>}
                 </div>
-              ) : <p className="text-slate-300 font-bold italic text-sm">Not yet awarded</p>}
-            </div>
+              )}
+
+              {/* Team Standings Position, Last 5 Completed Matches & Upcoming 5 Matches */}
+              {matchSubTab !== 'details' && (
+                <div className="w-full text-left">
+                  <TeamMatchDetailsStats
+                    teamA={teamA}
+                    teamB={teamB}
+                    currentMatch={liveMatch}
+                    allMatches={matches}
+                    allTeams={teams}
+                    tournament={tournament}
+                    onSelectMatch={(m) => setLiveMatch(m)}
+                    onSelectTeam={onSelectTeam}
+                  />
+                </div>
+              )}
 
             {isCreator && (
               <div id="admin-match-controls" className="w-full max-w-sm bg-slate-50/50 dark:bg-slate-900/50 border border-slate-150 dark:border-slate-800 rounded-3xl p-5 text-center space-y-3.5 shadow-sm mt-8">
@@ -1343,58 +1612,58 @@ export const MatchScoringView: React.FC<MatchScoringViewProps> = ({
       </div>
 
       {/* Match Facts Legend / Event Symbols Key */}
-      <div className="mt-4 px-4 py-3 bg-slate-50/50 rounded-2xl border border-slate-100/70 max-w-xs select-none text-[9px] uppercase tracking-wider">
-        <div className="flex flex-col gap-1.5 text-slate-500 font-black">
+      <div className="mt-4 px-4 py-3 bg-slate-50/70 dark:bg-slate-900/70 rounded-2xl border border-slate-150 dark:border-slate-800 max-w-xs select-none text-[9px] uppercase tracking-wider shadow-xs">
+        <div className="flex flex-col gap-1.5 text-slate-600 dark:text-slate-400 font-bold">
           <div className="flex items-center gap-1.5">
             <div className="w-6 shrink-0 flex items-center justify-start pl-0.5">
               <SoccerIcon className="w-3.5 h-3.5 text-emerald-500" />
             </div>
-            <span className="text-slate-300 font-normal">:</span>
-            <span>Goal</span>
+            <span className="text-slate-300 dark:text-slate-600 font-normal">:</span>
+            <span className="text-slate-700 dark:text-slate-300 font-black">Goal</span>
           </div>
           <div className="flex items-center gap-1.5">
             <div className="w-6 shrink-0 flex items-center justify-start pl-0.5">
-              <span className="w-2.5 h-3.5 bg-amber-400 rounded-[1.5px] block border border-amber-500/10 shadow-sm" />
+              <span className="w-2.5 h-3.5 bg-amber-400 rounded-[1.5px] block border border-amber-500/20 shadow-sm" />
             </div>
-            <span className="text-slate-300 font-normal">:</span>
-            <span>Yellow Card</span>
+            <span className="text-slate-300 dark:text-slate-600 font-normal">:</span>
+            <span className="text-slate-700 dark:text-slate-300 font-black">Yellow Card</span>
           </div>
           <div className="flex items-center gap-1.5">
             <div className="w-6 shrink-0 flex items-center justify-start pl-0.5">
-              <span className="w-2.5 h-3.5 bg-red-500 rounded-[1.5px] block border border-red-600/10 shadow-sm" />
+              <span className="w-2.5 h-3.5 bg-red-500 rounded-[1.5px] block border border-red-600/20 shadow-sm" />
             </div>
-            <span className="text-slate-300 font-normal">:</span>
-            <span>Red Card</span>
+            <span className="text-slate-300 dark:text-slate-600 font-normal">:</span>
+            <span className="text-slate-700 dark:text-slate-300 font-black">Red Card</span>
           </div>
           <div className="flex items-center gap-1.5">
             <div className="w-6 shrink-0 flex items-center justify-start pl-0.5">
               <ArrowDown className="w-3.5 h-3.5 text-emerald-500" strokeWidth={3} />
             </div>
-            <span className="text-slate-300 font-normal">:</span>
-            <span>Player Subbed In</span>
+            <span className="text-slate-300 dark:text-slate-600 font-normal">:</span>
+            <span className="text-slate-700 dark:text-slate-300 font-black">Player Subbed In</span>
           </div>
           <div className="flex items-center gap-1.5">
             <div className="w-6 shrink-0 flex items-center justify-start pl-0.5">
               <ArrowUp className="w-3.5 h-3.5 text-rose-500" strokeWidth={3} />
             </div>
-            <span className="text-slate-300 font-normal">:</span>
-            <span>Player Came Off</span>
+            <span className="text-slate-300 dark:text-slate-600 font-normal">:</span>
+            <span className="text-slate-700 dark:text-slate-300 font-black">Player Came Off</span>
           </div>
           <div className="flex items-center gap-1.5">
             <div className="w-6 shrink-0 flex items-center justify-start pl-0.5">
               <MissedPenaltyIcon className="w-4 h-4 text-rose-500" />
             </div>
-            <span className="text-slate-300 font-normal">:</span>
-            <span>Missed Penalty</span>
+            <span className="text-slate-300 dark:text-slate-600 font-normal">:</span>
+            <span className="text-slate-700 dark:text-slate-300 font-black">Missed Penalty</span>
           </div>
         </div>
       </div>
 
        <AnimatePresence>
         {confirmModal && (
-          <div key="custom-confirm-modal" className="fixed inset-0 z-[700] flex items-center justify-center p-4">
-            <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={() => setConfirmModal(null)} className="absolute inset-0 bg-slate-900/80 backdrop-blur-md" />
-            <motion.div initial={{ scale: 0.9, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.9, opacity: 0 }} className="relative bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 w-full max-w-sm rounded-[32px] p-8 shadow-2xl">
+          <div key="custom-confirm-modal" onClick={() => setConfirmModal(null)} className="fixed inset-0 z-[700] flex items-center justify-center p-4">
+            <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="absolute inset-0 bg-slate-900/80 backdrop-blur-md" />
+            <motion.div initial={{ scale: 0.9, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.9, opacity: 0 }} onClick={(e) => e.stopPropagation()} className="relative bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 w-full max-w-sm rounded-[32px] p-8 shadow-2xl">
               <button onClick={() => setConfirmModal(null)} className="absolute right-6 top-6 p-2 text-slate-300 hover:text-slate-600 dark:hover:text-slate-300 transition-colors"><X className="w-5 h-5" /></button>
               
               <div className="text-center mb-6">
@@ -1426,35 +1695,40 @@ export const MatchScoringView: React.FC<MatchScoringViewProps> = ({
           liveMatch={liveMatch}
           playersA={playersA}
           playersB={playersB}
+          events={events}
           penaltyTakerIds={penaltyTakerIds}
           isOnPitch={isOnPitch}
           addPenaltyKick={addPenaltyKick}
+          isEfootball={isEfootball}
+          onUndoLastPenalty={undoLastPenalty}
         />
 
       </AnimatePresence>
 
       <AnimatePresence>
-        <MatchEventModal
-          showEventModal={showEventModal}
-          setShowEventModal={setShowEventModal}
-          playersA={playersA}
-          playersB={playersB}
-          teamA={teamA}
-          teamB={teamB}
-          match={match}
-          redCardedPlayerIds={redCardedPlayerIds}
-          isOnPitch={isOnPitch}
-          getEligibleLeaving={getEligibleLeaving}
-          getEligibleSubs={getEligibleSubs}
-          addEvent={addEvent}
-        />
+        {!isEfootball && (
+          <MatchEventModal
+            showEventModal={showEventModal}
+            setShowEventModal={setShowEventModal}
+            playersA={playersA}
+            playersB={playersB}
+            teamA={teamA}
+            teamB={teamB}
+            match={match}
+            redCardedPlayerIds={redCardedPlayerIds}
+            isOnPitch={isOnPitch}
+            getEligibleLeaving={getEligibleLeaving}
+            getEligibleSubs={getEligibleSubs}
+            addEvent={addEvent}
+          />
+        )}
       </AnimatePresence>
 
       <AnimatePresence>
         {showFinishConfirm && (
-          <div className="fixed inset-0 z-[500] flex items-center justify-center p-4">
-            <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={() => setShowFinishConfirm(false)} className="absolute inset-0 bg-slate-900/80 backdrop-blur-md" />
-            <motion.div initial={{ scale: 0.9, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.9, opacity: 0 }} className="relative bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 w-full max-w-sm rounded-[32px] p-10 text-center shadow-2xl">
+          <div key="finish-confirm-modal" onClick={() => setShowFinishConfirm(false)} className="fixed inset-0 z-[500] flex items-center justify-center p-4">
+            <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="absolute inset-0 bg-slate-900/80 backdrop-blur-md" />
+            <motion.div initial={{ scale: 0.9, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.9, opacity: 0 }} onClick={(e) => e.stopPropagation()} className="relative bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 w-full max-w-sm rounded-[32px] p-10 text-center shadow-2xl">
               <div className="w-20 h-20 bg-red-50 dark:bg-red-950/20 rounded-full flex items-center justify-center mx-auto mb-6"><Shield className="w-10 h-10 text-red-500" /></div>
               <h3 className="text-2xl font-black mb-4 text-slate-900 dark:text-white">Finalize Result?</h3>
               <p className="text-slate-500 dark:text-slate-400 mb-8 font-medium">This will lock the match result and progress the tournament.</p>

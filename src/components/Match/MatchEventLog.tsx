@@ -128,7 +128,7 @@ export const MatchEventLog: React.FC<MatchEventLogProps> = ({
                         onClick={() => { if (pl && onSelectPlayer) onSelectPlayer(pl); }}
                         className={`text-[10px] sm:text-[11px] font-black text-slate-800 dark:text-slate-205 truncate w-full text-right ${pl && onSelectPlayer ? 'cursor-pointer hover:text-emerald-500 hover:underline' : ''}`}
                       >
-                        {pl?.name?.split(' #')[0]}
+                        {pl?.name?.split(' #')[0] || teamA?.name || 'Penalty'}
                       </p>
                       <p className={`text-[7px] sm:text-[8px] font-extrabold uppercase tracking-wider truncate w-full text-right ${result === 'goal' ? 'text-emerald-500' : 'text-red-500'}`}>Penalty {result}</p>
                     </div>
@@ -142,7 +142,7 @@ export const MatchEventLog: React.FC<MatchEventLogProps> = ({
                         onClick={() => { if (pl && onSelectPlayer) onSelectPlayer(pl); }}
                         className={`text-[10px] sm:text-[11px] font-black text-slate-800 dark:text-slate-205 truncate w-full text-left ${pl && onSelectPlayer ? 'cursor-pointer hover:text-emerald-500 hover:underline' : ''}`}
                       >
-                        {pl?.name?.split(' #')[0]}
+                        {pl?.name?.split(' #')[0] || teamB?.name || 'Penalty'}
                       </p>
                       <p className={`text-[7px] sm:text-[8px] font-extrabold uppercase tracking-wider truncate w-full text-left ${result === 'goal' ? 'text-emerald-500' : 'text-red-500'}`}>Penalty {result}</p>
                     </div>
@@ -298,7 +298,7 @@ export const MatchEventLog: React.FC<MatchEventLogProps> = ({
                       </div>
                     </div>
                   ) : (
-                    <div className="bg-slate-50/70 dark:bg-slate-950/40 hover:bg-slate-105 darK:hover:bg-slate-950/80 border border-slate-100 dark:border-slate-800 shadow-[2px_4px_12px_rgba(0,0,0,0.02)] flex flex-col items-start gap-1 transition-all duration-300 w-full max-w-[110px] xs:max-w-[140px] sm:max-w-[180px] min-w-[70px]">
+                    <div className="bg-slate-50/70 dark:bg-slate-950/40 hover:bg-white dark:hover:bg-slate-900 rounded-xl px-2 py-1 xs:px-3 xs:py-1.5 border border-slate-100 dark:border-slate-800 shadow-[2px_4px_12px_rgba(0,0,0,0.02)] flex flex-col items-start gap-1 transition-all duration-300 w-full max-w-[110px] xs:max-w-[140px] sm:max-w-[180px] min-w-[70px]">
                       <div className="flex items-center gap-1.5 w-full justify-start min-w-0">
                         {e.type === 'goal' ? (
                           <div className="w-4 h-4 flex items-center justify-center bg-emerald-50 dark:bg-emerald-950/20 rounded-lg p-0.5 shrink-0 animate-pulse">

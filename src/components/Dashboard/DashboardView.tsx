@@ -20,13 +20,15 @@ import {
   ChevronRight, 
   Plus,
   Search,
-  X
+  X,
+  Coins
 } from 'lucide-react';
 import { db, OperationType, handleFirestoreError } from '../../lib/firebase';
 import { Tournament, Team, Player, MatchEvent } from '../../types';
 import { SoccerIcon, PitchIcon } from '../common/Icons';
 import { formatTeamName } from '../../utils/football';
 import { renderTeamLogo } from '../../utils/avatarUtils';
+import { deleteTournamentCascading } from '../../utils/tournamentCleanup';
 
 interface DashboardViewProps {
   user: FirebaseUser;
@@ -34,6 +36,7 @@ interface DashboardViewProps {
   onTabChange?: (tab: 'tournaments' | 'teams' | 'profile' | 'following') => void;
   onSelectTournament: (t: Tournament) => void;
   onError: (err: any) => void;
+  searchQuery?: string;
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({ 
@@ -41,7 +44,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   activeTab, 
   onTabChange,
   onSelectTournament, 
-  onError 
+  onError,
+  searchQuery = ''
 }) => {
   const [userTournaments, setUserTournaments] = useState<Tournament[]>([]);
   const [followingTournaments, setFollowingTournaments] = useState<Tournament[]>([]);
@@ -50,9 +54,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [careerStats, setCareerStats] = useState({ goals: 0, assists: 0, matches: 0, yellow: 0, red: 0 });
   const [loading, setLoading] = useState(true);
   const [isDeletingId, setIsDeletingId] = useState<string | null>(null);
-  const [searchQuery, setSearchQuery] = useState('');
+  const [internalSearchQuery, setInternalSearchQuery] = useState('');
   const [isSearchExpanded, setIsSearchExpanded] = useState(false);
   const [tournamentFilter, setTournamentFilter] = useState<'created' | 'followed'>('created');
+
+  const effectiveSearch = (searchQuery || internalSearchQuery).trim().toLowerCase();
 
   useEffect(() => {
     const fetchUserData = async () => {
@@ -127,8 +133,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     }
 
     try {
-      await deleteDoc(doc(db, 'tournaments', tournamentId));
+      await deleteTournamentCascading(tournamentId);
       setUserTournaments(prev => prev.filter(t => t.id !== tournamentId));
+      setUserTeams(prev => prev.filter(t => t.tournamentId !== tournamentId));
       setIsDeletingId(null);
     } catch (err) {
       onError(err);
@@ -145,43 +152,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     </div>
   );
 
-  const tabsList = [
-    { id: 'tournaments' as const, label: 'Tournaments', icon: Trophy },
-    { id: 'following' as const, label: 'Following', icon: Heart },
-    { id: 'teams' as const, label: 'Squads', icon: Users },
-    { id: 'profile' as const, label: 'My Career', icon: Settings }
-  ];
-
   return (
-    <div className="space-y-8">
-      {onTabChange && (
-        <div className="flex bg-slate-100/60 dark:bg-slate-900/60 p-1 rounded-2xl border border-slate-200/40 dark:border-slate-800/80 max-w-lg">
-          {tabsList.map(tab => {
-            const isActive = activeTab === tab.id;
-            const Icon = tab.icon;
-            return (
-              <button
-                key={tab.id}
-                onClick={() => onTabChange(tab.id)}
-                className={`flex-1 flex items-center justify-center gap-2 py-3 px-4 rounded-[14px] text-[10px] font-black uppercase tracking-wider transition-all cursor-pointer ${
-                  isActive
-                    ? 'bg-emerald-500 text-white shadow-lg shadow-emerald-500/15'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden sm:inline">{tab.label}</span>
-              </button>
-            );
-          })}
-        </div>
-      )}
+    <div className="space-y-6">
 
       <AnimatePresence mode="wait">
         <motion.div 
           key={activeTab}
           onAnimationStart={() => {
-            setSearchQuery('');
+            setInternalSearchQuery('');
             setIsSearchExpanded(false);
           }}
           initial={{ opacity: 0, x: 20 }}
@@ -245,13 +223,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                               autoFocus
                               type="text"
                               placeholder="Search tournaments..."
-                              value={searchQuery}
-                              onChange={(e) => setSearchQuery(e.target.value)}
+                              value={internalSearchQuery}
+                              onChange={(e) => setInternalSearchQuery(e.target.value)}
                               className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 pl-4 pr-10 py-2 rounded-xl text-base md:text-xs focus:outline-none focus:ring-2 focus:ring-emerald-500/25 font-semibold placeholder:text-slate-400 dark:placeholder:text-slate-500 shadow-sm"
                             />
-                            {searchQuery && (
+                            {internalSearchQuery && (
                               <button 
-                                onClick={() => setSearchQuery('')}
+                                onClick={() => setInternalSearchQuery('')}
                                 className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:text-slate-500 dark:hover:text-slate-300 transition-colors"
                               >
                                 <X className="w-3 h-3" />
@@ -264,7 +242,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                          layout
                          onClick={() => {
                            setIsSearchExpanded(!isSearchExpanded);
-                           if (isSearchExpanded) setSearchQuery('');
+                           if (isSearchExpanded) setInternalSearchQuery('');
                          }}
                          className={`p-2.5 rounded-xl transition-all shadow-sm flex items-center justify-center cursor-pointer ${isSearchExpanded ? 'bg-slate-200 dark:bg-slate-800 text-slate-800 dark:text-slate-200 hover:scale-105' : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-900/40'}`}
                       >
@@ -286,7 +264,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   </motion.div>
                 </motion.div>
                 <div className="grid grid-cols-1 gap-4">
-                  {(tournamentFilter === 'created' ? userTournaments : followingTournaments).filter(t => t.name.toLowerCase().includes(searchQuery.toLowerCase())).length === 0 ? (
+                  {(tournamentFilter === 'created' ? userTournaments : followingTournaments).filter(t => !effectiveSearch || t.name.toLowerCase().includes(effectiveSearch)).length === 0 ? (
                     <div className="p-16 text-center bg-slate-50 dark:bg-slate-900/50 rounded-[40px] border-2 border-dashed border-slate-200 dark:border-slate-850">
                       <p className="text-slate-400 dark:text-slate-500 font-bold mb-6 italic">No tournaments found.</p>
                       {tournamentFilter === 'created' && userTournaments.length === 0 && (
@@ -294,10 +272,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       )}
                     </div>
                   ) : (
-                    (tournamentFilter === 'created' ? userTournaments : followingTournaments).filter(t => t.name.toLowerCase().includes(searchQuery.toLowerCase())).map(t => (
+                    (tournamentFilter === 'created' ? userTournaments : followingTournaments).filter(t => !effectiveSearch || t.name.toLowerCase().includes(effectiveSearch)).map(t => (
                       <div 
                         key={t.id} 
-                        className="group bg-white dark:bg-slate-900 p-6 rounded-[32px] border border-slate-100 dark:border-slate-800/80 hover:border-emerald-200 dark:hover:border-emerald-500/50 shadow-sm hover:shadow-xl hover:shadow-emerald-500/5 transition-all flex items-center justify-between"
+                        className="group bg-white dark:bg-[#0f172a] p-6 rounded-[28px] border-2 border-slate-200 dark:border-slate-700/80 hover:border-emerald-500 dark:hover:border-emerald-500 shadow-[0_4px_20px_-4px_rgba(15,23,42,0.10)] dark:shadow-[0_8px_30px_rgba(0,0,0,0.55)] hover:shadow-xl transition-all flex items-center justify-between"
                       >
                         <div className="flex items-center gap-5 cursor-pointer flex-1 min-w-0" onClick={() => onSelectTournament(t)}>
                           <div className={`w-14 h-14 md:w-16 md:h-16 bg-slate-50 dark:bg-slate-950 rounded-[22px] flex items-center justify-center transition-all shrink-0 ${tournamentFilter === 'followed' ? 'group-hover:bg-rose-50 dark:group-hover:bg-rose-950/20 group-hover:scale-105' : 'group-hover:bg-emerald-50 dark:group-hover:bg-emerald-950/40 group-hover:scale-105'}`}>
@@ -309,11 +287,28 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                           </div>
                           <div className="min-w-0">
                             <h4 className="font-bold text-slate-900 dark:text-slate-100 uppercase tracking-tight text-base md:text-xl truncate">{t.name}</h4>
-                            <div className="flex items-center gap-2 mt-1">
+                            <div className="flex items-center gap-2 mt-1 flex-wrap">
                               <span className="text-[9px] md:text-[10px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-widest truncate">{t.type.replace('_', ' ')}</span>
+                              {(t.seasonNumber || t.seasonYear) && (
+                                <span className="text-[8px] font-black uppercase tracking-wider bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 px-1.5 py-0.5 rounded">
+                                  S{t.seasonNumber || 1}{t.seasonYear ? ` · ${t.seasonYear}` : ''}
+                                </span>
+                              )}
                               {(t.category === 'efootball' || t.isEfootball) && (
                                 <span className="text-[8px] font-black uppercase tracking-wider bg-indigo-50 dark:bg-indigo-950/40 text-indigo-500 dark:text-indigo-400 px-1.5 py-0.5 rounded border border-indigo-200/40 dark:border-indigo-800/40">
                                   eFootball
+                                </span>
+                              )}
+                              {(t.category === 'efootball' || t.isEfootball) && t.entryFee && (
+                                <span className="text-[8px] font-black uppercase tracking-wider bg-amber-500/10 text-amber-700 dark:text-amber-300 px-1.5 py-0.5 rounded inline-flex items-center gap-0.5">
+                                  <Coins className="w-2.5 h-2.5" />
+                                  {t.entryFee}
+                                </span>
+                              )}
+                              {(t.category === 'efootball' || t.isEfootball) && t.prizeMoney && (
+                                <span className="text-[8px] font-black uppercase tracking-wider bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 px-1.5 py-0.5 rounded inline-flex items-center gap-0.5">
+                                  <Trophy className="w-2.5 h-2.5" />
+                                  {t.prizeMoney}
                                 </span>
                               )}
                               <span className="w-1 h-1 rounded-full bg-slate-200 dark:bg-slate-800" />
@@ -354,13 +349,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                             autoFocus
                             type="text"
                             placeholder="Search tournaments..."
-                            value={searchQuery}
-                            onChange={(e) => setSearchQuery(e.target.value)}
+                            value={internalSearchQuery}
+                            onChange={(e) => setInternalSearchQuery(e.target.value)}
                             className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 pl-4 pr-10 py-2 rounded-xl text-base md:text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/20 font-semibold placeholder:text-slate-400 dark:placeholder:text-slate-500 shadow-sm"
                           />
-                          {searchQuery && (
+                          {internalSearchQuery && (
                             <button 
-                              onClick={() => setSearchQuery('')}
+                              onClick={() => setInternalSearchQuery('')}
                               className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:text-slate-500 dark:hover:text-slate-300"
                             >
                               <X className="w-3 h-3" />
@@ -372,7 +367,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     <button 
                        onClick={() => {
                          setIsSearchExpanded(!isSearchExpanded);
-                         if (isSearchExpanded) setSearchQuery('');
+                         if (isSearchExpanded) setInternalSearchQuery('');
                        }}
                        className={`p-2 rounded-xl transition-all ${isSearchExpanded ? 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300' : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-100'}`}
                     >
@@ -381,16 +376,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   </div>
                 </div>
                 <div className="grid grid-cols-1 gap-4">
-                  {followingTournaments.filter(t => t.name.toLowerCase().includes(searchQuery.toLowerCase())).length === 0 ? (
+                  {followingTournaments.filter(t => !effectiveSearch || t.name.toLowerCase().includes(effectiveSearch)).length === 0 ? (
                     <div className="p-16 text-center bg-slate-50 dark:bg-slate-900/50 rounded-[40px] border-2 border-dashed border-slate-200 dark:border-slate-850">
                       <p className="text-slate-400 dark:text-slate-500 font-bold italic">No followed tournaments match your search.</p>
                     </div>
                   ) : (
-                    followingTournaments.filter(t => t.name.toLowerCase().includes(searchQuery.toLowerCase())).map(t => (
+                    followingTournaments.filter(t => !effectiveSearch || t.name.toLowerCase().includes(effectiveSearch)).map(t => (
                       <div 
                         key={t.id} 
                         onClick={() => onSelectTournament(t)}
-                        className="group bg-white dark:bg-slate-900 p-6 rounded-[32px] border border-slate-100 dark:border-slate-800/80 hover:border-rose-200 dark:hover:border-rose-500/50 shadow-sm transition-all cursor-pointer flex items-center justify-between"
+                        className="group bg-white dark:bg-[#0f172a] p-6 rounded-[28px] border-2 border-slate-200 dark:border-slate-700/80 hover:border-rose-400 dark:hover:border-rose-500/80 shadow-[0_4px_20px_-4px_rgba(15,23,42,0.10)] dark:shadow-[0_8px_30px_rgba(0,0,0,0.55)] hover:shadow-xl transition-all cursor-pointer flex items-center justify-between"
                       >
                         <div className="flex items-center gap-5">
                           <div className="w-14 h-14 bg-slate-50 dark:bg-slate-950 rounded-[22px] flex items-center justify-center group-hover:bg-rose-50 dark:group-hover:bg-rose-950/20 group-hover:scale-105 transition-all">
@@ -479,7 +474,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   </h3>
                   <div className="grid grid-cols-1 gap-3">
                     {userTournaments.map(t => (
-                      <div key={t.id} className="bg-white dark:bg-slate-900 p-6 rounded-[32px] border border-slate-100 dark:border-slate-800 flex items-center justify-between shadow-sm">
+                      <div key={t.id} className="bg-white dark:bg-[#0f172a] p-6 rounded-[28px] border-2 border-slate-200 dark:border-slate-700/80 flex items-center justify-between shadow-[0_4px_20px_-4px_rgba(15,23,42,0.10)] dark:shadow-[0_8px_30px_rgba(0,0,0,0.55)]">
                         <div className="flex items-center gap-4">
                           <Trophy className="w-5 h-5 text-slate-200 dark:text-slate-700" />
                           <span className="font-bold text-slate-700 dark:text-slate-300">{t.name}</span>

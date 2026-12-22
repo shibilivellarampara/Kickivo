@@ -7,6 +7,17 @@ let originalWidth = '';
 let originalTop = '';
 let scrollY = 0;
 
+export function resetBodyScrollLock() {
+  activeLocks = 0;
+  document.body.style.overflow = '';
+  document.body.style.position = '';
+  document.body.style.width = '';
+  document.body.style.top = '';
+  document.body.style.pointerEvents = '';
+  document.documentElement.style.overflow = '';
+  document.documentElement.style.pointerEvents = '';
+}
+
 /**
  * Robust scroll lock that prevents background scrolling on iOS Safari, Android, and Desktop
  * when any modal, popup, or bottom-sheet is open.

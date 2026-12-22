@@ -15,6 +15,9 @@ import {
   doc, 
   getDocFromServer, 
   getDoc,
+  getDocs,
+  where,
+  limit,
   setDoc 
 } from 'firebase/firestore';
 import { 
@@ -35,12 +38,19 @@ import {
   Shield,
   Sun,
   Moon,
-  Settings,
-  Smartphone
+  Smartphone,
+  Search
 } from 'lucide-react';
-import { auth, db, OperationType, handleFirestoreError } from './lib/firebase';
+import { auth, db, OperationType, handleFirestoreError, isOfflineFirestoreError } from './lib/firebase';
 import { Tournament } from './types';
 import { AppLogo } from './components/common/Icons';
+import {
+  readCachedTournamentsSync,
+  readCachedTournaments,
+  saveCachedTournaments,
+  readCachedTournamentDataSync,
+} from './utils/offlineCache';
+import { slugifyTournamentName } from './utils/football';
 
 // Extracted Components
 import { HomeView } from './components/Home/HomeView';
@@ -50,15 +60,50 @@ import { CreateTournamentView } from './components/Tournament/CreateTournamentVi
 import { JoinTeamView } from './components/Tournament/JoinTeamView';
 import { RecruitmentBoard } from './components/views/RecruitmentBoard';
 import { PWAInstallButton } from './components/common/PWAInstallButton';
+import { OfflineIndicator } from './components/common/OfflineIndicator';
+import { useOnlinePresence } from './hooks/useOnlinePresence';
+import { resetBodyScrollLock } from './hooks/useBodyScrollLock';
+import { OnlinePresenceBadge } from './components/common/OnlinePresenceBadge';
 
 export default function App() {
+  type AppView = 'home' | 'tournament' | 'create-tournament' | 'dashboard' | 'join-team';
+  type DashboardTabType = 'tournaments' | 'teams' | 'profile' | 'following';
+
   const [user, setUser] = useState<FirebaseUser | null>(null);
-  const [view, setView] = useState<'home' | 'tournament' | 'create-tournament' | 'dashboard' | 'join-team'>('home');
-  const [dashboardTab, setDashboardTab] = useState<'tournaments' | 'teams' | 'profile' | 'following'>('tournaments');
+  const [tournaments, setTournaments] = useState<Tournament[]>(() => readCachedTournamentsSync());
+  const resolveTournamentLookupKey = (params: URLSearchParams): string | null => {
+    const tParam = params.get('t') || params.get('tournament');
+    if (tParam) return tParam;
+    const jtParam = params.get('joinTournament');
+    if (jtParam && jtParam !== '0' && jtParam !== '1' && jtParam !== 'true' && jtParam !== 'false') {
+      return jtParam;
+    }
+    return null;
+  };
+
+  const [view, setView] = useState<AppView>(() => {
+    const params = new URLSearchParams(window.location.search);
+    const joinT = params.get('join');
+    const tourneyId = params.get('t') || params.get('tournament');
+    const joinTournamentParam = params.get('joinTournament');
+    if (joinT && tourneyId) return 'join-team';
+    if (tourneyId || (joinTournamentParam && joinTournamentParam !== '0' && joinTournamentParam !== 'false')) return 'tournament';
+    const viewParam = params.get('view');
+    if (viewParam === 'dashboard' || viewParam === 'create-tournament') return viewParam;
+    return 'home';
+  });
+  const [dashboardTab, setDashboardTab] = useState<DashboardTabType>(() => {
+    const dtab = new URLSearchParams(window.location.search).get('dtab');
+    const valid: DashboardTabType[] = ['tournaments', 'teams', 'profile', 'following'];
+    return valid.includes(dtab as DashboardTabType) ? (dtab as DashboardTabType) : 'tournaments';
+  });
   const [isProfileOpen, setIsProfileOpen] = useState(false);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     return (localStorage.getItem('theme') as 'light' | 'dark') || 'light';
   });
+
+  // Real-time online presence tracking across active sessions (count visible only to authorized account)
+  const { onlineCount, isLoading: isPresenceLoading, canViewOnlineCount } = useOnlinePresence(user);
 
   useEffect(() => {
     const root = window.document.documentElement;
@@ -79,11 +124,42 @@ export default function App() {
     localStorage.setItem('theme', theme);
   }, [theme]);
 
-  const [selectedTournament, setSelectedTournament] = useState<Tournament | null>(null);
-  const [joinData, setJoinData] = useState<{ teamId: string, tournamentId: string } | null>(null);
-  const [tournaments, setTournaments] = useState<Tournament[]>([]);
+  const [selectedTournament, setSelectedTournament] = useState<Tournament | null>(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('join')) return null;
+    const lookupKey = resolveTournamentLookupKey(params);
+    if (!lookupKey) return null;
+    const cachedList = readCachedTournamentsSync();
+    const fromList = cachedList.find(
+      t => t.id === lookupKey || t.slug === lookupKey || slugifyTournamentName(t.name) === lookupKey
+    );
+    if (fromList) return fromList;
+    return readCachedTournamentDataSync(lookupKey)?.tournament || null;
+  });
+  const [joinData, setJoinData] = useState<{ teamId: string, tournamentId: string } | null>(() => {
+    const params = new URLSearchParams(window.location.search);
+    const joinT = params.get('join');
+    const tourneyT = params.get('t');
+    return (joinT && tourneyT) ? { teamId: joinT, tournamentId: tourneyT } : null;
+  });
   const [followedIds, setFollowedIds] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
+  const [headerSearchQuery, setHeaderSearchQuery] = useState('');
+  const searchInputRef = React.useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      } else if (e.key === 'Escape' && document.activeElement === searchInputRef.current) {
+        setHeaderSearchQuery('');
+        searchInputRef.current?.blur();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
 
   useEffect(() => {
     if (!user) {
@@ -117,26 +193,43 @@ export default function App() {
     });
   }, [view]);
 
+  const goHome = React.useCallback(() => {
+    setIsProfileOpen(false);
+    const url = new URL(window.location.href);
+    ['view', 'dtab', 't', 'tournament', 'tab', 'm', 'team', 'join', 'joinTournament', 's'].forEach((k) => {
+      url.searchParams.delete(k);
+    });
+    window.history.replaceState({}, '', `${url.pathname}${url.search}`);
+    historyRef.current = ['home'];
+    setViewHistory(['home']);
+    setSelectedTournament(null);
+    setView('home');
+    resetBodyScrollLock();
+  }, []);
+
+  useEffect(() => {
+    setIsProfileOpen(false);
+    resetBodyScrollLock();
+  }, [view]);
+
   const handleGoBack = React.useCallback(() => {
     const prev = historyRef.current;
     if (prev.length > 1) {
       const nextHistory = [...prev];
       nextHistory.pop(); // Remove current view
       const lastView = nextHistory[nextHistory.length - 1];
-      
+      if (lastView === 'home') {
+        goHome();
+        return;
+      }
+
       historyRef.current = nextHistory;
       setViewHistory(nextHistory);
       setView(lastView as any);
-      if (lastView === 'home') {
-        setSelectedTournament(null);
-      }
     } else {
-      historyRef.current = ['home'];
-      setViewHistory(['home']);
-      setView('home');
-      setSelectedTournament(null);
+      goHome();
     }
-  }, []);
+  }, [goHome]);
 
   const clearError = () => setGlobalError(null);
   const clearMessage = () => setGlobalMessage(null);
@@ -173,14 +266,18 @@ export default function App() {
     // Swipe left-to-right detector
     let touchStartX = 0;
     let touchStartY = 0;
+    let ignoreSwipeBack = false;
 
     const handleTouchStart = (e: TouchEvent) => {
       if (e.touches.length !== 1) return;
+      const target = e.target as HTMLElement | null;
+      ignoreSwipeBack = Boolean(target?.closest('[data-no-swipe-back="true"]'));
       touchStartX = e.touches[0].clientX;
       touchStartY = e.touches[0].clientY;
     };
 
     const handleTouchEnd = (e: TouchEvent) => {
+      if (ignoreSwipeBack || viewRef.current === 'home') return;
       if (e.changedTouches.length !== 1) return;
       const touchEndX = e.changedTouches[0].clientX;
       const touchEndY = e.changedTouches[0].clientY;
@@ -210,29 +307,49 @@ export default function App() {
       if (firebaseUser) {
         try {
           const userRef = doc(db, 'users', firebaseUser.uid);
-          const userDoc = await getDocFromServer(userRef);
-          if (!userDoc.exists()) {
-            await setDoc(userRef, {
-              uid: firebaseUser.uid,
-              displayName: firebaseUser.displayName || 'Anonymous',
-              email: firebaseUser.email || '',
-              photoURL: firebaseUser.photoURL || '',
-              role: 'user'
-            });
+          if (typeof navigator === 'undefined' || navigator.onLine) {
+            const userDoc = await getDocFromServer(userRef);
+            if (!userDoc.exists()) {
+              await setDoc(userRef, {
+                uid: firebaseUser.uid,
+                displayName: firebaseUser.displayName || 'Anonymous',
+                email: firebaseUser.email || '',
+                photoURL: firebaseUser.photoURL || '',
+                role: 'user'
+              });
+            }
+          } else {
+            await getDoc(userRef).catch(() => {});
           }
         } catch (e) {
-          handleFirestoreError(e, OperationType.WRITE, `users/${firebaseUser.uid}`);
+          if (!isOfflineFirestoreError(e)) {
+            handleFirestoreError(e, OperationType.WRITE, `users/${firebaseUser.uid}`);
+          }
         }
       }
       setLoading(false);
     });
 
+    // Hydrate from Service Worker Cache Storage if synchronous cache was empty
+    readCachedTournaments().then((cached) => {
+      if (cached.length > 0) {
+        setTournaments(prev => (prev.length === 0 ? cached : prev));
+      }
+    }).catch(() => {});
+
     const q = query(collection(db, 'tournaments'), orderBy('createdAt', 'desc'));
     const unsubscribeTournaments = onSnapshot(q, (snapshot) => {
       const docs = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Tournament));
-      setTournaments(docs);
+      if (docs.length > 0 || !snapshot.metadata.fromCache) {
+        setTournaments(docs);
+        if (docs.length > 0) {
+          saveCachedTournaments(docs).catch(() => {});
+        }
+      }
     }, (error) => {
-      handleFirestoreError(error, OperationType.GET, 'tournaments');
+      if (!isOfflineFirestoreError(error)) {
+        handleFirestoreError(error, OperationType.GET, 'tournaments');
+      }
     });
 
     (window as any).triggerCreateTournament = () => setView('create-tournament');
@@ -293,18 +410,138 @@ export default function App() {
       return;
     }
 
-    if (tournaments.length > 0 && view === 'home') {
-      const tourneyId = params.get('t') || params.get('tournament');
-      const joinT = params.get('join');
-      if (tourneyId && !joinT) {
-        const found = tournaments.find(t => t.id === tourneyId);
-        if (found) {
-          setSelectedTournament(found);
-          setView('tournament');
+    const lookupKey = resolveTournamentLookupKey(params);
+    const joinT = params.get('join');
+    if (lookupKey && !joinT && view === 'tournament' && !selectedTournament) {
+      const found = tournaments.find(
+        t => t.id === lookupKey || t.slug === lookupKey || slugifyTournamentName(t.name) === lookupKey
+      );
+      if (found) {
+        setSelectedTournament(found);
+        return;
+      }
+
+      const cachedPayload = readCachedTournamentDataSync(lookupKey);
+      if (cachedPayload?.tournament) {
+        setSelectedTournament(cachedPayload.tournament);
+      }
+
+      let cancelled = false;
+      (async () => {
+        try {
+          // 1. Check short_urls mapping first (handles slug links, duplicate-name disambiguation, and renamed tournaments)
+          const shortSnap = await getDoc(doc(db, 'short_urls', lookupKey));
+          if (cancelled) return;
+          if (shortSnap.exists()) {
+            const shortData = shortSnap.data() as { tournamentId?: string; url?: string };
+            let resolvedId = shortData.tournamentId || null;
+            if (!resolvedId && shortData.url) {
+              try {
+                resolvedId = new URL(shortData.url).searchParams.get('t');
+              } catch {}
+            }
+            if (resolvedId) {
+              const fromList = tournaments.find(t => t.id === resolvedId);
+              if (fromList) {
+                setSelectedTournament(fromList);
+                return;
+              }
+              const targetSnap = await getDoc(doc(db, 'tournaments', resolvedId));
+              if (cancelled) return;
+              if (targetSnap.exists()) {
+                setSelectedTournament({ id: targetSnap.id, ...targetSnap.data() } as Tournament);
+                return;
+              }
+            }
+          }
+
+          // 2. Direct tournament document ID lookup
+          const directSnap = await getDoc(doc(db, 'tournaments', lookupKey));
+          if (cancelled) return;
+          if (directSnap.exists()) {
+            setSelectedTournament({ id: directSnap.id, ...directSnap.data() } as Tournament);
+            return;
+          }
+
+          // 3. Slug field query fallback
+          const slugSnap = await getDocs(
+            query(collection(db, 'tournaments'), where('slug', '==', lookupKey), limit(1))
+          );
+          if (cancelled) return;
+          if (!slugSnap.empty) {
+            const firstDoc = slugSnap.docs[0];
+            setSelectedTournament({ id: firstDoc.id, ...firstDoc.data() } as Tournament);
+            return;
+          }
+
+          if (!cachedPayload?.tournament) {
+            goHome();
+          }
+        } catch (err) {
+          if (!cancelled && !isOfflineFirestoreError(err)) {
+            console.error('Failed to load tournament via direct link:', err);
+          }
         }
+      })();
+
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [tournaments, view, selectedTournament, goHome]);
+
+  // If user reloads on an auth-required view while signed out, cleanly redirect once auth finishes loading
+  useEffect(() => {
+    if (!loading && !user && (view === 'dashboard' || view === 'create-tournament')) {
+      setView('home');
+    }
+  }, [loading, user, view]);
+
+  // Sync top-level navigation state to URL query parameters so refresh returns to exact page
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (url.searchParams.get('s') || view === 'join-team') return;
+
+    if (view === 'home') {
+      url.searchParams.delete('view');
+      url.searchParams.delete('dtab');
+      url.searchParams.delete('t');
+      url.searchParams.delete('tournament');
+      url.searchParams.delete('tab');
+      url.searchParams.delete('m');
+      url.searchParams.delete('team');
+      url.searchParams.delete('joinTournament');
+    } else if (view === 'create-tournament') {
+      url.searchParams.set('view', 'create-tournament');
+      url.searchParams.delete('dtab');
+      url.searchParams.delete('t');
+      url.searchParams.delete('tournament');
+      url.searchParams.delete('tab');
+      url.searchParams.delete('m');
+      url.searchParams.delete('team');
+      url.searchParams.delete('joinTournament');
+    } else if (view === 'dashboard') {
+      url.searchParams.set('view', 'dashboard');
+      url.searchParams.set('dtab', dashboardTab);
+      url.searchParams.delete('t');
+      url.searchParams.delete('tournament');
+      url.searchParams.delete('tab');
+      url.searchParams.delete('m');
+      url.searchParams.delete('team');
+      url.searchParams.delete('joinTournament');
+    } else if (view === 'tournament' && selectedTournament) {
+      url.searchParams.delete('view');
+      url.searchParams.delete('dtab');
+      url.searchParams.delete('tournament');
+      const jtParam = url.searchParams.get('joinTournament');
+      const hasSlugJoin = Boolean(jtParam && jtParam !== '0' && jtParam !== '1' && jtParam !== 'true' && jtParam !== 'false');
+      if (!hasSlugJoin) {
+        url.searchParams.set('t', selectedTournament.id);
       }
     }
-  }, [tournaments, view]);
+
+    window.history.replaceState({}, '', `${url.pathname}${url.search}`);
+  }, [view, dashboardTab, selectedTournament?.id]);
 
   const login = async () => {
     try {
@@ -325,7 +562,7 @@ export default function App() {
   const logout = async () => {
     try {
       await signOut(auth);
-      setView('home');
+      goHome();
     } catch (e) {
       handleError(e);
     }
@@ -351,9 +588,7 @@ export default function App() {
             }}
             className="mb-8"
           >
-            <div className="w-24 h-24 bg-emerald-500 rounded-[32px] flex items-center justify-center shadow-2xl shadow-emerald-500/20">
-              <Zap className="w-12 h-12 text-white fill-white" />
-            </div>
+            <AppLogo className="w-24 h-24 rounded-[32px] shadow-2xl shadow-emerald-500/20 border border-slate-200/70 dark:border-slate-800" />
           </motion.div>
 
           {/* Name Display: Character by Character */}
@@ -393,169 +628,218 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-sans overflow-x-hidden transition-colors duration-300">
-      <header className="fixed top-0 left-0 right-0 z-[100] w-full bg-white/85 dark:bg-slate-900/90 backdrop-blur-3xl border-b border-black/5 dark:border-white/10 shadow-[0_4px_16px_-4px_rgba(15,23,42,0.16)] dark:shadow-[0_4px_16px_-4px_rgba(0,0,0,0.6)] px-4 md:px-8 pt-[env(safe-area-inset-top,0px)] transition-colors duration-300">
-        <div className="h-16 md:h-20 flex items-center justify-between w-full">
-          <div className="flex items-center gap-4">
-            <div className="flex items-center gap-2 md:gap-3 cursor-pointer group" onClick={() => { setView('home'); setSelectedTournament(null); }}>
-              <div className="w-8 h-8 md:w-10 md:h-10 bg-emerald-500 rounded-xl flex items-center justify-center shadow-lg shadow-emerald-500/20">
-                <Zap className="w-5 h-5 md:w-6 md:h-6 text-white fill-white" />
-              </div>
-              <span className="font-black text-xl md:text-2xl tracking-tighter uppercase italic text-slate-900 dark:text-white">Kickivo</span>
+      <header className="fixed top-0 left-0 right-0 z-[100] w-full bg-white/85 dark:bg-slate-900/90 backdrop-blur-3xl border-b border-black/5 dark:border-white/10 shadow-[0_4px_16px_-4px_rgba(15,23,42,0.16)] dark:shadow-[0_4px_16px_-4px_rgba(0,0,0,0.6)] px-3 sm:px-4 md:px-8 pt-[env(safe-area-inset-top,0px)] transition-colors duration-300">
+        <div className="h-14 md:h-20 flex items-center justify-between w-full gap-2 sm:gap-3">
+          {/* Brand */}
+          <div className="flex items-center shrink-0">
+            <button type="button" onClick={goHome} className="flex items-center gap-2 cursor-pointer group text-left">
+              <AppLogo className="w-8 h-8 md:w-10 md:h-10 rounded-xl shadow-md shadow-emerald-500/15 border border-slate-200/60 dark:border-slate-700/60 shrink-0" />
+              <span className="font-black text-xl md:text-2xl tracking-tighter uppercase italic text-slate-900 dark:text-white hidden sm:inline">Kickivo</span>
+            </button>
+          </div>
+
+          {/* Direct Inline Header Search Input (No popup) */}
+          <div className="flex-1 min-w-0 sm:max-w-sm md:max-w-md">
+            <div className="relative flex items-center w-full">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 pointer-events-none shrink-0" />
+              <input 
+                ref={searchInputRef}
+                type="text"
+                value={headerSearchQuery}
+                onChange={(e) => setHeaderSearchQuery(e.target.value)}
+                placeholder={
+                  view === 'home' 
+                    ? 'Search tournaments...' 
+                    : view === 'tournament' 
+                      ? 'Search teams...' 
+                      : view === 'dashboard' 
+                        ? 'Search tournaments...' 
+                        : 'Search...'
+                }
+                className="w-full h-9 md:h-10 bg-slate-100/90 dark:bg-slate-800/80 border border-slate-200/60 dark:border-slate-700/60 rounded-xl pl-9 pr-8 text-xs md:text-sm font-semibold text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/25 focus:border-emerald-500 transition-all shadow-2xs"
+              />
+              {headerSearchQuery && (
+                <button 
+                  type="button"
+                  onClick={() => setHeaderSearchQuery('')}
+                  className="absolute right-2 p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition"
+                  title="Clear search"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
           </div>
 
-        {/* Center Desktop Navigation */}
-        <nav className="hidden lg:flex items-center gap-1 bg-slate-100/80 dark:bg-slate-800/80 p-1.5 rounded-2xl border border-slate-200/40 dark:border-slate-700/60 shadow-sm transition-colors">
-          <button 
-            onClick={() => { setView('home'); setSelectedTournament(null); }} 
-            className={`px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all flex items-center gap-2 ${
-              view === 'home' 
-                ? 'bg-emerald-500 text-white shadow-md shadow-emerald-500/20 font-black' 
-                : 'text-slate-600 dark:text-slate-300 hover:text-slate-800 dark:hover:text-white'
-            }`}
-          >
-            <LayoutGrid className="w-4 h-4" />
-            Explore
-          </button>
-          
-          <button 
-            onClick={() => { setView('dashboard'); setDashboardTab('tournaments'); }} 
-            className={`px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all flex items-center gap-2 ${
-              view === 'dashboard' && dashboardTab === 'tournaments' 
-                ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 shadow-md font-black' 
-                : 'text-slate-600 dark:text-slate-300 hover:text-slate-800 dark:hover:text-white'
-            }`}
-          >
-            <Trophy className="w-4 h-4" />
-            Tournaments
-          </button>
-
-          {user && (
-            <>
+          {/* Center Desktop Navigation - hidden when in tournament screen to remove replica navigation */}
+          {view !== 'tournament' && (
+            <nav className="hidden xl:flex items-center gap-1 bg-slate-100/80 dark:bg-slate-800/80 p-1.5 rounded-2xl border border-slate-200/40 dark:border-slate-700/60 shadow-sm transition-colors shrink-0">
               <button 
-                onClick={() => { setView('dashboard'); setDashboardTab('following'); }} 
-                className={`px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all flex items-center gap-2 ${
-                  view === 'dashboard' && dashboardTab === 'following' 
-                    ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 shadow-md font-black' 
+                onClick={goHome} 
+                className={`px-3.5 py-1.5 rounded-xl text-xs font-black uppercase tracking-wider transition-all flex items-center gap-1.5 ${
+                  view === 'home' 
+                    ? 'bg-emerald-500 text-white shadow-md shadow-emerald-500/20 font-black' 
                     : 'text-slate-600 dark:text-slate-300 hover:text-slate-800 dark:hover:text-white'
                 }`}
               >
-                <Star className="w-4 h-4 text-amber-500" />
-                Following
-              </button>
-
-              <button 
-                onClick={() => { setView('dashboard'); setDashboardTab('teams'); }} 
-                className={`px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all flex items-center gap-2 ${
-                  view === 'dashboard' && dashboardTab === 'teams' 
-                    ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 shadow-md font-black' 
-                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-800 dark:hover:text-white'
-                }`}
-              >
-                <Users className="w-4 h-4 text-blue-500" />
-                Squads
-              </button>
-            </>
-          )}
-        </nav>
-
-        {/* Right side Profile & Quick Theme toggle */}
-        <div className="flex items-center gap-2.5 md:gap-3">
-          <button 
-            type="button" 
-            onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')} 
-            className="p-2 md:p-2.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 rounded-xl transition-all"
-            aria-label="Toggle Theme"
-          >
-            {theme === 'light' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4 text-amber-400" />}
-          </button>
-
-          {user ? (
-            <div className="relative">
-              <button 
-                onClick={() => setIsProfileOpen(!isProfileOpen)} 
-                className="flex items-center gap-2.5 p-1 bg-black/5 hover:bg-black/10 dark:bg-white/5 dark:hover:bg-white/10 rounded-full transition-all focus:outline-none"
-              >
-                <img src={user.photoURL || ''} alt="Profile" className="w-8 h-8 md:w-10 md:h-10 rounded-full border-2 border-white dark:border-slate-800" />
+                <LayoutGrid className="w-3.5 h-3.5" />
+                Explore
               </button>
               
+              <button 
+                onClick={() => { setView('dashboard'); setDashboardTab('tournaments'); }} 
+                className={`px-3.5 py-1.5 rounded-xl text-xs font-black uppercase tracking-wider transition-all flex items-center gap-1.5 ${
+                  view === 'dashboard' && dashboardTab === 'tournaments' 
+                    ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 shadow-md font-black' 
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-800 dark:hover:text-white'
+                }`}
+              >
+                <Trophy className="w-3.5 h-3.5" />
+                Tournaments
+              </button>
+
+              {user && (
+                <>
+                  <button 
+                    onClick={() => { setView('dashboard'); setDashboardTab('following'); }} 
+                    className={`px-3.5 py-1.5 rounded-xl text-xs font-black uppercase tracking-wider transition-all flex items-center gap-1.5 ${
+                      view === 'dashboard' && dashboardTab === 'following' 
+                        ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 shadow-md font-black' 
+                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-800 dark:hover:text-white'
+                    }`}
+                  >
+                    <Star className="w-3.5 h-3.5 text-amber-500" />
+                    Following
+                  </button>
+
+                  <button 
+                    onClick={() => { setView('dashboard'); setDashboardTab('teams'); }} 
+                    className={`px-3.5 py-1.5 rounded-xl text-xs font-black uppercase tracking-wider transition-all flex items-center gap-1.5 ${
+                      view === 'dashboard' && dashboardTab === 'teams' 
+                        ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 shadow-md font-black' 
+                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-800 dark:hover:text-white'
+                    }`}
+                  >
+                    <Users className="w-3.5 h-3.5 text-blue-500" />
+                    Squads
+                  </button>
+                </>
+              )}
+            </nav>
+          )}
+
+          {/* Right side Actions: Live Online Presence Badge (authorized viewer only), Theme toggle & Profile */}
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {canViewOnlineCount && (
+              <OnlinePresenceBadge
+                onlineCount={onlineCount}
+                isLoading={isPresenceLoading}
+              />
+            )}
+
+            <button 
+              type="button" 
+              onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')} 
+              className="w-9 h-9 md:w-10 md:h-10 flex items-center justify-center bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 rounded-xl transition-all cursor-pointer shadow-2xs shrink-0"
+              aria-label="Toggle Theme"
+            >
+              {theme === 'light' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4 text-amber-400" />}
+            </button>
+
+          {user ? (
+            <div className="relative shrink-0">
+              <button 
+                onClick={() => setIsProfileOpen(!isProfileOpen)} 
+                className="flex items-center justify-center p-0.5 bg-black/5 hover:bg-black/10 dark:bg-white/5 dark:hover:bg-white/10 rounded-full transition-all focus:outline-none"
+              >
+                <img src={user.photoURL || ''} alt="Profile" className="w-8 h-8 md:w-9 md:h-9 rounded-full border-2 border-white dark:border-slate-800 object-cover" />
+              </button>
+              
+              {isProfileOpen && (
+                <div className="fixed inset-0 z-40" onClick={() => setIsProfileOpen(false)} />
+              )}
               <AnimatePresence>
                 {isProfileOpen && (
-                  <>
-                    <div className="fixed inset-0 z-40" onClick={() => setIsProfileOpen(false)} />
-                    <motion.div 
-                      initial={{ opacity: 0, scale: 0.95, y: 15 }}
-                      animate={{ opacity: 1, scale: 1, y: 0 }}
-                      exit={{ opacity: 0, scale: 0.95, y: 15 }}
-                      transition={{ duration: 0.15 }}
-                      className="absolute right-0 mt-3 w-64 bg-white dark:bg-slate-900 border border-slate-200/60 dark:border-slate-800 rounded-3xl shadow-xl z-50 overflow-hidden divide-y divide-slate-150 dark:divide-slate-800"
-                    >
-                      <div className="px-5 py-4">
+                  <motion.div
+                    key="user-profile-dropdown"
+                    initial={{ opacity: 0, scale: 0.95, y: 15 }}
+                    animate={{ opacity: 1, scale: 1, y: 0 }}
+                    exit={{ opacity: 0, scale: 0.95, y: 15 }}
+                    transition={{ duration: 0.15 }}
+                    className="absolute right-0 mt-3 w-64 bg-white dark:bg-slate-900 border border-slate-200/60 dark:border-slate-800 rounded-3xl shadow-xl z-50 overflow-hidden divide-y divide-slate-150 dark:divide-slate-800"
+                  >
+                    <div className="px-5 py-4">
+                      <div className="flex items-center justify-between">
                         <p className="text-[9px] font-black uppercase text-slate-400 dark:text-slate-500 tracking-wider">Signed In As</p>
-                        <p className="font-bold text-sm text-slate-800 dark:text-slate-200 truncate mt-1">{user.displayName || 'Player'}</p>
-                        <p className="text-xs text-slate-400 dark:text-slate-500 truncate mt-0.5">{user.email}</p>
-                      </div>
-
-                      <div className="p-2 space-y-1">
-                        <button 
-                          onClick={() => { 
-                            setView('dashboard'); 
-                            setDashboardTab('profile'); 
-                            setIsProfileOpen(false); 
-                          }}
-                          className="w-full flex items-center gap-3 px-4 py-3 text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 rounded-2xl transition-all text-left"
-                        >
-                          <UserIcon className="w-4 h-4 text-emerald-500" />
-                          <span>My Profile</span>
-                        </button>
-
-                        <button 
-                          onClick={() => { 
-                            setView('dashboard'); 
-                            setDashboardTab('tournaments'); 
-                            setIsProfileOpen(false); 
-                          }}
-                          className="w-full flex items-center gap-3 px-4 py-3 text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 rounded-2xl transition-all text-left"
-                        >
-                          <Settings className="w-4 h-4 text-slate-500" />
-                          <span>Dashboard Settings</span>
-                        </button>
-
-                        <PWAInstallButton 
-                          variant="menu" 
-                          onSelect={() => setIsProfileOpen(false)} 
-                        />
-
-                        <button 
-                          onClick={() => { 
-                            setTheme(theme === 'light' ? 'dark' : 'light'); 
-                          }}
-                          className="w-full flex items-center justify-between px-4 py-3 text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 rounded-2xl transition-all text-left"
-                        >
-                          <div className="flex items-center gap-3">
-                            {theme === 'light' ? <Moon className="w-4 h-4 text-slate-500" /> : <Sun className="w-4 h-4 text-amber-500" />}
-                            <span>Dark Theme</span>
-                          </div>
-                          <span className="text-[10px] text-slate-400 dark:text-slate-500 lowercase bg-slate-100 dark:bg-slate-800 px-2 py-0.5 rounded-full font-mono">
-                            {theme === 'dark' ? 'on' : 'off'}
+                        {canViewOnlineCount && (
+                          <span className="flex items-center gap-1 text-[10px] font-bold text-emerald-600 dark:text-emerald-400">
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                            {onlineCount} online
                           </span>
-                        </button>
+                        )}
                       </div>
+                      <p className="font-bold text-sm text-slate-800 dark:text-slate-200 truncate mt-1">{user.displayName || 'Player'}</p>
+                      <p className="text-xs text-slate-400 dark:text-slate-500 truncate mt-0.5">{user.email}</p>
+                    </div>
 
-                      <div className="p-2">
-                        <button 
-                          onClick={() => { 
-                            logout(); 
-                            setIsProfileOpen(false); 
-                          }}
-                          className="w-full flex items-center gap-3 px-4 py-3 text-xs font-bold uppercase tracking-wider text-red-500 hover:bg-red-50 dark:hover:bg-red-500/10 rounded-2xl transition-all text-left"
-                        >
-                          <LogOut className="w-4 h-4" />
-                          <span>Logout</span>
-                        </button>
-                      </div>
-                    </motion.div>
-                  </>
+                    <div className="p-2 space-y-1">
+                      <button 
+                        onClick={() => { 
+                          setView('dashboard'); 
+                          setDashboardTab('profile'); 
+                          setIsProfileOpen(false); 
+                        }}
+                        className="w-full flex items-center gap-3 px-4 py-3 text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 rounded-2xl transition-all text-left"
+                      >
+                        <UserIcon className="w-4 h-4 text-emerald-500" />
+                        <span>My Profile</span>
+                      </button>
+
+                      <button 
+                        onClick={() => { 
+                          setIsProfileOpen(false);
+                          window.location.reload();
+                        }}
+                        className="w-full flex items-center gap-3 px-4 py-3 text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 rounded-2xl transition-all text-left cursor-pointer"
+                      >
+                        <RefreshCw className="w-4 h-4 text-emerald-500" />
+                        <span>Refresh</span>
+                      </button>
+
+                      <PWAInstallButton 
+                        variant="menu" 
+                        onSelect={() => setIsProfileOpen(false)} 
+                      />
+
+                      <button 
+                        onClick={() => { 
+                          setTheme(theme === 'light' ? 'dark' : 'light'); 
+                        }}
+                        className="w-full flex items-center justify-between px-4 py-3 text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 rounded-2xl transition-all text-left"
+                      >
+                        <div className="flex items-center gap-3">
+                          {theme === 'light' ? <Moon className="w-4 h-4 text-slate-500" /> : <Sun className="w-4 h-4 text-amber-500" />}
+                          <span>Dark Theme</span>
+                        </div>
+                        <span className="text-[10px] text-slate-400 dark:text-slate-500 lowercase bg-slate-100 dark:bg-slate-800 px-2 py-0.5 rounded-full font-mono">
+                          {theme === 'dark' ? 'on' : 'off'}
+                        </span>
+                      </button>
+                    </div>
+
+                    <div className="p-2">
+                      <button 
+                        onClick={() => { 
+                          logout(); 
+                          setIsProfileOpen(false); 
+                        }}
+                        className="w-full flex items-center gap-3 px-4 py-3 text-xs font-bold uppercase tracking-wider text-red-500 hover:bg-red-50 dark:hover:bg-red-500/10 rounded-2xl transition-all text-left"
+                      >
+                        <LogOut className="w-4 h-4" />
+                        <span>Logout</span>
+                      </button>
+                    </div>
+                  </motion.div>
                 )}
               </AnimatePresence>
             </div>
@@ -574,51 +858,65 @@ export default function App() {
                 <UserIcon className="w-4 h-4" />
               </button>
 
+              {isProfileOpen && (
+                <div className="fixed inset-0 z-40" onClick={() => setIsProfileOpen(false)} />
+              )}
               <AnimatePresence>
                 {isProfileOpen && (
-                  <>
-                    <div className="fixed inset-0 z-40" onClick={() => setIsProfileOpen(false)} />
-                    <motion.div 
-                      initial={{ opacity: 0, scale: 0.95, y: 15 }}
-                      animate={{ opacity: 1, scale: 1, y: 0 }}
-                      exit={{ opacity: 0, scale: 0.95, y: 15 }}
-                      transition={{ duration: 0.15 }}
-                      className="absolute right-0 mt-3 w-64 bg-white dark:bg-slate-900 border border-slate-200/60 dark:border-slate-800 rounded-3xl shadow-xl z-50 overflow-hidden divide-y divide-slate-150 dark:divide-slate-800"
-                    >
-                      <div className="px-5 py-4">
+                  <motion.div
+                    key="guest-profile-dropdown"
+                    initial={{ opacity: 0, scale: 0.95, y: 15 }}
+                    animate={{ opacity: 1, scale: 1, y: 0 }}
+                    exit={{ opacity: 0, scale: 0.95, y: 15 }}
+                    transition={{ duration: 0.15 }}
+                    className="absolute right-0 mt-3 w-64 bg-white dark:bg-slate-900 border border-slate-200/60 dark:border-slate-800 rounded-3xl shadow-xl z-50 overflow-hidden divide-y divide-slate-150 dark:divide-slate-800"
+                  >
+                    <div className="px-5 py-4">
+                      <div className="flex items-center justify-between">
                         <p className="text-[9px] font-black uppercase text-slate-400 dark:text-slate-500 tracking-wider">Welcome Guest</p>
-                        <p className="font-bold text-sm text-slate-800 dark:text-slate-200 truncate mt-1">Kickivo Arena</p>
                       </div>
+                      <p className="font-bold text-sm text-slate-800 dark:text-slate-200 truncate mt-1">Kickivo Arena</p>
+                    </div>
 
-                      <div className="p-2 space-y-1">
-                        <button 
-                          onClick={() => { login(); setIsProfileOpen(false); }}
-                          className="w-full flex items-center gap-3 px-4 py-3 text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 rounded-2xl transition-all text-left"
-                        >
-                          <LogIn className="w-4 h-4 text-emerald-500" />
-                          <span>Sign In with Google</span>
-                        </button>
+                    <div className="p-2 space-y-1">
+                      <button 
+                        onClick={() => { login(); setIsProfileOpen(false); }}
+                        className="w-full flex items-center gap-3 px-4 py-3 text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 rounded-2xl transition-all text-left"
+                      >
+                        <LogIn className="w-4 h-4 text-emerald-500" />
+                        <span>Sign In with Google</span>
+                      </button>
 
-                        <PWAInstallButton 
-                          variant="menu" 
-                          onSelect={() => setIsProfileOpen(false)} 
-                        />
+                      <button 
+                        onClick={() => { 
+                          setIsProfileOpen(false);
+                          window.location.reload();
+                        }}
+                        className="w-full flex items-center gap-3 px-4 py-3 text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 rounded-2xl transition-all text-left cursor-pointer"
+                      >
+                        <RefreshCw className="w-4 h-4 text-emerald-500" />
+                        <span>Refresh</span>
+                      </button>
 
-                        <button 
-                          onClick={() => { setTheme(theme === 'light' ? 'dark' : 'light'); }}
-                          className="w-full flex items-center justify-between px-4 py-3 text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 rounded-2xl transition-all text-left"
-                        >
-                          <div className="flex items-center gap-3">
-                            {theme === 'light' ? <Moon className="w-4 h-4 text-slate-500" /> : <Sun className="w-4 h-4 text-amber-500" />}
-                            <span>Dark Theme</span>
-                          </div>
-                          <span className="text-[10px] text-slate-400 dark:text-slate-500 lowercase bg-slate-100 dark:bg-slate-800 px-2 py-0.5 rounded-full font-mono">
-                            {theme === 'dark' ? 'on' : 'off'}
-                          </span>
-                        </button>
-                      </div>
-                    </motion.div>
-                  </>
+                      <PWAInstallButton 
+                        variant="menu" 
+                        onSelect={() => setIsProfileOpen(false)} 
+                      />
+
+                      <button 
+                        onClick={() => { setTheme(theme === 'light' ? 'dark' : 'light'); }}
+                        className="w-full flex items-center justify-between px-4 py-3 text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 rounded-2xl transition-all text-left"
+                      >
+                        <div className="flex items-center gap-3">
+                          {theme === 'light' ? <Moon className="w-4 h-4 text-slate-500" /> : <Sun className="w-4 h-4 text-amber-500" />}
+                          <span>Dark Theme</span>
+                        </div>
+                        <span className="text-[10px] text-slate-400 dark:text-slate-500 lowercase bg-slate-100 dark:bg-slate-800 px-2 py-0.5 rounded-full font-mono">
+                          {theme === 'dark' ? 'on' : 'off'}
+                        </span>
+                      </button>
+                    </div>
+                  </motion.div>
                 )}
               </AnimatePresence>
             </div>
@@ -646,46 +944,89 @@ export default function App() {
             </div>
           </motion.div>
         )}
+
       </AnimatePresence>
 
-      <div className="max-w-7xl mx-auto px-4 pt-[calc(4.75rem+env(safe-area-inset-top,0px))] md:pt-[7.5rem] pb-[calc(6rem+env(safe-area-inset-bottom,0px))] w-full dark:text-slate-100 transition-colors">
-        <main className="min-h-[80vh] min-w-0 pb-28 md:pb-8">
-          <AnimatePresence mode="wait">
+      <div className="max-w-7xl mx-auto px-3 sm:px-4 pt-[calc(4.25rem+env(safe-area-inset-top,0px))] md:pt-[6.25rem] pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] w-full dark:text-slate-100 transition-colors">
+        <main className="min-h-[80vh] min-w-0 pb-24 md:pb-8">
             {view === 'home' && (
-              <motion.div key="home" className="space-y-12">
-                <HomeView tournaments={tournaments} user={user} followedIds={followedIds} onSelectTournament={(t) => { setSelectedTournament(t); setView('tournament'); }} />
-                <RecruitmentBoard user={user} onError={handleError} notify={notify} />
-              </motion.div>
-            )}
-            {view === 'tournament' && selectedTournament && (
-              <motion.div key="tournament">
-                <TournamentView 
-                  tournament={selectedTournament} 
+              <div key="home" className="space-y-12">
+                <HomeView 
+                  tournaments={tournaments} 
                   user={user} 
-                  onBack={() => { setView('home'); setSelectedTournament(null); }} 
+                  followedIds={followedIds} 
+                  onSelectTournament={(t) => { setSelectedTournament(t); setView('tournament'); }} 
+                  searchQuery={headerSearchQuery}
+                  onlineCount={canViewOnlineCount ? onlineCount : undefined}
+                />
+                <RecruitmentBoard 
+                  user={user} 
                   onError={handleError} 
                   notify={notify} 
+                  searchQuery={headerSearchQuery}
+                  onSelectTournamentId={async (tId) => {
+                    const cached = tournaments.find(t => t.id === tId) || readCachedTournamentDataSync(tId)?.tournament;
+                    if (cached) {
+                      setSelectedTournament(cached);
+                      setView('tournament');
+                      return;
+                    }
+                    try {
+                      const snap = await getDoc(doc(db, 'tournaments', tId));
+                      if (snap.exists()) {
+                        setSelectedTournament({ id: snap.id, ...snap.data() } as Tournament);
+                        setView('tournament');
+                      } else {
+                        notify('Tournament not found.');
+                      }
+                    } catch (err) {
+                      handleError(err);
+                    }
+                  }}
                 />
-              </motion.div>
+              </div>
             )}
+            {view === 'tournament' && !selectedTournament && (
+              <div key="tournament-loading" className="py-24 text-center space-y-3">
+                <div className="w-10 h-10 mx-auto rounded-full border-4 border-emerald-500/25 border-t-emerald-500 animate-spin" />
+                <p className="text-xs font-bold uppercase tracking-widest text-slate-400">Loading tournament...</p>
+              </div>
+            )}
+            {view === 'tournament' && selectedTournament && (() => {
+              const activeTournament = tournaments.find(t => t.id === selectedTournament.id) || selectedTournament;
+              return (
+                <div key={`tournament-${activeTournament.id}`}>
+                  <TournamentView 
+                    key={activeTournament.id}
+                    tournament={activeTournament} 
+                    user={user} 
+                    onBack={goHome} 
+                    onSelectTournament={(t) => { setSelectedTournament(t); setView('tournament'); }}
+                    onError={handleError} 
+                    notify={notify} 
+                    searchQuery={headerSearchQuery}
+                  />
+                </div>
+              );
+            })()}
             {view === 'create-tournament' && (
-              <motion.div key="create">
+              <div key="create">
                 <CreateTournamentView user={user} onSuccess={() => { setView('dashboard'); setDashboardTab('tournaments'); notify('Tournament created!'); }} onError={handleError} />
-              </motion.div>
+              </div>
             )}
             {view === 'join-team' && user && joinData && (
-              <motion.div key="join" className="max-w-xl mx-auto">
+              <div key="join" className="max-w-xl mx-auto">
                 <JoinTeamView 
                   teamId={joinData.teamId} 
                   tournamentId={joinData.tournamentId} 
                   user={user} 
                   onSuccess={() => { setView('dashboard'); setDashboardTab('teams'); notify('Joined the team!'); window.history.replaceState({}, '', '/'); }} 
-                  onCancel={() => setView('home')} 
+                  onCancel={goHome} 
                 />
-              </motion.div>
+              </div>
             )}
             {view === 'join-team' && !user && joinData && (
-              <motion.div key="join-signin" className="max-w-xl mx-auto">
+              <div key="join-signin" className="max-w-xl mx-auto">
                 <div className="bg-white dark:bg-slate-900 rounded-[40px] p-8 md:p-12 border border-slate-200 dark:border-slate-800 shadow-xl text-center space-y-6">
                   <p className="text-[10px] font-black uppercase tracking-widest text-emerald-500">Invitation to Join</p>
                   <h2 className="text-3xl font-black uppercase tracking-tighter text-slate-900 dark:text-white">Sign in to join your team</h2>
@@ -694,19 +1035,25 @@ export default function App() {
                     <button onClick={login} className="w-full py-5 bg-emerald-500 text-white rounded-2xl font-black text-xs uppercase tracking-widest hover:bg-emerald-600 transition-all shadow-lg shadow-emerald-100">
                       Sign in with Google
                     </button>
-                    <button onClick={() => setView('home')} className="text-slate-400 font-bold text-xs uppercase tracking-widest hover:text-slate-600">
+                    <button onClick={goHome} className="text-slate-400 font-bold text-xs uppercase tracking-widest hover:text-slate-600">
                       Cancel
                     </button>
                   </div>
                 </div>
-              </motion.div>
+              </div>
             )}
             {view === 'dashboard' && user && (
-              <motion.div key="dashboard">
-                <DashboardView user={user} activeTab={dashboardTab} onTabChange={setDashboardTab} onSelectTournament={(t) => { setSelectedTournament(t); setView('tournament'); }} onError={handleError} />
-              </motion.div>
+              <div key="dashboard">
+                <DashboardView 
+                  user={user} 
+                  activeTab={dashboardTab} 
+                  onTabChange={setDashboardTab} 
+                  onSelectTournament={(t) => { setSelectedTournament(t); setView('tournament'); }} 
+                  onError={handleError} 
+                  searchQuery={headerSearchQuery}
+                />
+              </div>
             )}
-          </AnimatePresence>
         </main>
       </div>
 
@@ -727,8 +1074,7 @@ export default function App() {
                 key={item.id} 
                 onClick={() => { 
                   if (item.id === 'home') {
-                    setView('home'); 
-                    setSelectedTournament(null);
+                    goHome();
                   } else { 
                     setView('dashboard'); 
                     setDashboardTab(item.tab as any); 
@@ -759,8 +1105,7 @@ export default function App() {
                 key={item.id} 
                 onClick={() => { 
                   if (item.id === 'home' || item.id === 'tournaments') {
-                    setView('home'); 
-                    setSelectedTournament(null);
+                    goHome();
                   } else if (item.isSignIn) {
                     login();
                   }
@@ -775,6 +1120,7 @@ export default function App() {
           })
         )}
       </nav>
+      <OfflineIndicator />
     </div>
   );
 }

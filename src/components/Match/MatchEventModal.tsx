@@ -41,18 +41,18 @@ export const MatchEventModal: React.FC<MatchEventModalProps> = ({
   if (!showEventModal) return null;
 
   return (
-    <div key="event-modal" className="fixed inset-0 z-[500] flex items-center justify-center p-4">
+    <div key="event-modal" onClick={() => setShowEventModal(null)} className="fixed inset-0 z-[500] flex items-center justify-center p-4">
       <motion.div
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
         exit={{ opacity: 0 }}
-        onClick={() => setShowEventModal(null)}
         className="absolute inset-0 bg-slate-900/80 backdrop-blur-md"
       />
       <motion.div
         initial={{ scale: 0.9, opacity: 0 }}
         animate={{ scale: 1, opacity: 1 }}
         exit={{ scale: 0.9, opacity: 0 }}
+        onClick={(e) => e.stopPropagation()}
         className="relative bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 w-full max-w-sm rounded-[32px] p-8 shadow-2xl"
       >
         <button

@@ -11,6 +11,11 @@ interface MatchTimerProps {
 }
 
 export const MatchTimer: React.FC<MatchTimerProps> = ({ match, isCreator, tournament }) => {
+  // If tournament match duration is disabled/null, do not render or run timer
+  if (!tournament.matchDuration || tournament.matchDuration <= 0) {
+    return null;
+  }
+
   const [elapsed, setElapsed] = useState(0);
   
   useEffect(() => {

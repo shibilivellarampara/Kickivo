@@ -21,10 +21,23 @@
         "id": { "type": "string" },
         "name": { "type": "string" },
         "description": { "type": "string" },
-        "type": { "type": "string", "enum": ["league", "knockout"] },
+        "type": { "type": "string", "enum": ["league", "knockout", "league_playoff"] },
         "creatorId": { "type": "string" },
         "status": { "type": "string", "enum": ["upcoming", "live", "completed"] },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "seasonNumber": { "type": "number" },
+        "seasonYear": { "type": "string" },
+        "seriesId": { "type": "string" },
+        "previousSeasonId": { "type": "string" },
+        "championTeamId": { "type": "string" },
+        "championTeamName": { "type": "string" },
+        "championLogoURL": { "type": "string" },
+        "runnerUpTeamName": { "type": "string" },
+        "teamsCount": { "type": "number" },
+        "matchesCount": { "type": "number" },
+        "entryFee": { "type": "string" },
+        "prizeMoney": { "type": "string" },
+        "chatEnabled": { "type": "boolean" }
       },
       "required": ["id", "name", "type", "creatorId", "status"]
     },
@@ -35,8 +48,11 @@
       "properties": {
         "id": { "type": "string" },
         "name": { "type": "string" },
+        "shortName": { "type": "string" },
+        "teamNumber": { "type": "string" },
         "logoURL": { "type": "string" },
         "captainId": { "type": "string" },
+        "creatorId": { "type": "string" },
         "tournamentId": { "type": "string" }
       },
       "required": ["id", "name", "tournamentId"]
@@ -97,10 +113,96 @@
         "userId": { "type": "string" },
         "userName": { "type": "string" },
         "content": { "type": "string" },
-        "type": { "type": "string", "enum": ["looking_for_team", "looking_for_player", "friendly_match"] },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "type": { "type": "string", "enum": ["looking_for_team", "looking_for_player", "friendly_match", "efootball_tournament", "tournament_open"] },
+        "category": { "type": "string", "enum": ["football", "efootball"] },
+        "isEfootball": { "type": "boolean" },
+        "whatsappLink": { "type": "string" },
+        "entryFee": { "type": "string" },
+        "prizeMoney": { "type": "string" },
+        "tournamentId": { "type": "string" },
+        "tournamentName": { "type": "string" },
+        "tournamentType": { "type": "string", "enum": ["league", "knockout", "league_playoff"] },
+        "maxTeams": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "userId", "content", "type", "createdAt"]
+    },
+    "TournamentJoinRequest": {
+      "title": "TournamentJoinRequest",
+      "description": "Team join request submitted by a user to join a tournament",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "tournamentId": { "type": "string" },
+        "userId": { "type": "string" },
+        "userName": { "type": "string" },
+        "userPhoto": { "type": "string" },
+        "teamName": { "type": "string" },
+        "shortName": { "type": "string" },
+        "teamNumber": { "type": "string" },
+        "logoURL": { "type": "string" },
+        "message": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "accepted", "rejected"] },
+        "teamId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "tournamentId", "userId", "userName", "teamName", "status"]
+    },
+    "TeamChatThread": {
+      "title": "TeamChatThread",
+      "description": "Chat thread metadata between two competing teams in a tournament",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "tournamentId": { "type": "string" },
+        "teamAId": { "type": "string" },
+        "teamBId": { "type": "string" },
+        "participantUids": { "type": "array" },
+        "lastMessageText": { "type": "string" },
+        "lastSenderUid": { "type": "string" },
+        "lastSenderTeamId": { "type": "string" },
+        "lastSenderName": { "type": "string" },
+        "lastSenderTeamName": { "type": "string" },
+        "lastMessageAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "tournamentId", "teamAId", "teamBId", "participantUids"]
+    },
+    "TeamChatMessage": {
+      "title": "TeamChatMessage",
+      "description": "Real-time message exchanged between two teams before or after their match",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "chatId": { "type": "string" },
+        "tournamentId": { "type": "string" },
+        "senderUid": { "type": "string" },
+        "senderName": { "type": "string" },
+        "senderPhoto": { "type": "string" },
+        "senderTeamId": { "type": "string" },
+        "senderTeamName": { "type": "string" },
+        "senderRole": { "type": "string", "enum": ["team", "host"] },
+        "text": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "chatId", "tournamentId", "senderUid", "senderName", "senderRole", "text"]
+    },
+    "Presence": {
+      "title": "Presence",
+      "description": "Real-time presence session tracking active users",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "userName": { "type": "string" },
+        "userPhoto": { "type": "string" },
+        "updatedAt": { "type": "number" },
+        "state": { "type": "string", "enum": ["online", "away", "offline"] }
+      },
+      "required": ["id", "updatedAt", "state"]
     }
   },
   "firestore": {
@@ -128,9 +230,25 @@
       "schema": "MatchEvent",
       "description": "Events occurring during a match"
     },
+    "tournaments/{tournamentId}/joinRequests/{requestId}": {
+      "schema": "TournamentJoinRequest",
+      "description": "Requests from players/captains to join a tournament with their team"
+    },
+    "tournaments/{tournamentId}/chats/{chatId}": {
+      "schema": "TeamChatThread",
+      "description": "Chat threads between two teams scheduled to play or who have played"
+    },
+    "tournaments/{tournamentId}/chats/{chatId}/messages/{messageId}": {
+      "schema": "TeamChatMessage",
+      "description": "Messages inside an opponent team chat thread"
+    },
     "recruitment/{postId}": {
       "schema": "RecruitmentPost",
       "description": "Community recruitment posts"
+    },
+    "presence/{presenceId}": {
+      "schema": "Presence",
+      "description": "Active session heartbeats for real-time online user count"
     }
   }
 }

@@ -52,18 +52,18 @@ export const LineupSetupWizard: React.FC<LineupSetupWizardProps> = ({
   if (!showLineupConfirm) return null;
 
   return (
-    <div className="fixed inset-0 z-[500] flex items-center justify-center p-4">
+    <div key="lineup-wizard-modal" onClick={() => setShowLineupConfirm(false)} className="fixed inset-0 z-[500] flex items-center justify-center p-4">
       <motion.div
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
         exit={{ opacity: 0 }}
-        onClick={() => setShowLineupConfirm(false)}
         className="absolute inset-0 bg-slate-900/80 backdrop-blur-md"
       />
       <motion.div
         initial={{ scale: 0.9, opacity: 0 }}
         animate={{ scale: 1, opacity: 1 }}
         exit={{ scale: 0.9, opacity: 0 }}
+        onClick={(e) => e.stopPropagation()}
         className="relative bg-white w-full max-w-lg rounded-[32px] p-8 shadow-2xl flex flex-col max-h-[85vh]"
       >
         {/* Multi-step Header */}
@@ -340,11 +340,12 @@ export const LineupSetupWizard: React.FC<LineupSetupWizardProps> = ({
               <button
                 type="button"
                 onClick={async () => {
+                  const hasTimer = !!(tournament.matchDuration && tournament.matchDuration > 0);
                   if (match.status === 'scheduled') {
                     await updateDoc(doc(db, `tournaments/${tournament.id}/matches/${match.id}`), {
                       status: 'live',
-                      isTimerRunning: true,
-                      timerStartTime: serverTimestamp(),
+                      isTimerRunning: hasTimer,
+                      timerStartTime: hasTimer ? serverTimestamp() : null,
                       elapsedTimeOnPause: 0,
                       lineupA: tempLineupA,
                       subsA: tempSubsA,
@@ -353,7 +354,7 @@ export const LineupSetupWizard: React.FC<LineupSetupWizardProps> = ({
                     });
                   }
                   setShowLineupConfirm(false);
-                  notify('Match Started & Timer Running!');
+                  notify(hasTimer ? 'Match Started & Timer Running!' : 'Match Started!');
                 }}
                 className="bg-emerald-500 text-white font-black py-4 px-8 rounded-2xl shadow-xl shadow-emerald-500/20 active:scale-95 hover:bg-emerald-600 transition-all text-[10px] uppercase tracking-widest flex items-center gap-2"
               >

@@ -73,14 +73,17 @@ service cloud.firestore {
         return data.name is string && data.name.size() <= 100 &&
                data.type in ['league', 'knockout', 'league_playoff'] &&
                data.status in ['upcoming', 'live', 'completed', 'finished'] &&
-               data.creatorId == request.auth.uid;
+               data.creatorId == request.auth.uid &&
+               (!('chatEnabled' in data) || data.chatEnabled is bool);
       }
 
       allow read: if true;
       allow create: if isSignedIn() && isValidTournament(incoming());
       allow update: if isSignedIn() && (
         // Tournament Creator can update settings, status, editors list, etc.
-        (existing().creatorId == request.auth.uid && incoming().creatorId == existing().creatorId) ||
+        (existing().creatorId == request.auth.uid &&
+         incoming().creatorId == existing().creatorId &&
+         (!('chatEnabled' in incoming()) || incoming().chatEnabled is bool)) ||
         // User joining as an editor via editor invite token
         (
           "editorInviteToken" in existing() &&
@@ -96,7 +99,26 @@ service cloud.firestore {
     // Team Rules
     match /tournaments/{tournamentId}/teams/{teamId} {
       allow read: if true;
-      allow create, update: if isTournamentEditor(tournamentId);
+      allow create: if isTournamentEditor(tournamentId) &&
+                    (!('teamNumber' in incoming()) || (incoming().teamNumber is string && incoming().teamNumber.size() <= 30));
+      allow update: if isSignedIn() && (
+        (
+          isTournamentEditor(tournamentId) &&
+          (!('teamNumber' in incoming()) || (incoming().teamNumber is string && incoming().teamNumber.size() <= 30))
+        ) ||
+        (
+          (existing().creatorId == request.auth.uid || ('captainId' in existing() && existing().captainId == request.auth.uid)) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['teamNumber', 'updatedAt']) &&
+          (!('teamNumber' in incoming()) || (incoming().teamNumber is string && incoming().teamNumber.size() <= 30))
+        ) ||
+        (
+          (!('captainId' in existing()) || existing().captainId == null) &&
+          'claimToken' in existing() &&
+          existing().claimToken != null &&
+          incoming().captainId == request.auth.uid &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['captainId', 'updatedAt'])
+        )
+      );
       allow delete: if isTournamentEditor(tournamentId) || (isSignedIn() && (!exists(/databases/$(database)/documents/tournaments/$(tournamentId)) || resource.data.creatorId == request.auth.uid));
 
       match /players/{playerId} {
@@ -117,6 +139,180 @@ service cloud.firestore {
     match /tournaments/{tournamentId}/matches/{matchId}/events/{eventId} {
       allow read: if true;
       allow create, update, delete: if isTournamentEditor(tournamentId);
+    }
+
+    // Tournament Join Request Rules
+    match /tournaments/{tournamentId}/joinRequests/{requestId} {
+      function isValidJoinRequest(data) {
+        return data.userId == request.auth.uid &&
+               data.tournamentId == tournamentId &&
+               data.userName is string &&
+               data.userName.size() > 0 &&
+               data.userName.size() <= 120 &&
+               data.teamName is string &&
+               data.teamName.size() > 0 &&
+               data.teamName.size() <= 60 &&
+               (!('shortName' in data) || (data.shortName is string && data.shortName.size() <= 5)) &&
+               (!('teamNumber' in data) || (data.teamNumber is string && data.teamNumber.size() <= 30)) &&
+               (!('logoURL' in data) || (data.logoURL is string && data.logoURL.size() <= 500)) &&
+               (!('userPhoto' in data) || (data.userPhoto is string && data.userPhoto.size() <= 500)) &&
+               (!('message' in data) || (data.message is string && data.message.size() <= 300)) &&
+               (!('teamId' in data) || isValidId(data.teamId)) &&
+               data.status in ['pending', 'accepted', 'rejected'];
+      }
+
+      allow get: if isSignedIn() && isValidId(requestId) && (
+        requestId == request.auth.uid ||
+        (resource != null && resource.data.userId == request.auth.uid) ||
+        isTournamentEditor(tournamentId)
+      );
+      allow list: if isSignedIn() && (
+        resource.data.userId == request.auth.uid ||
+        isTournamentEditor(tournamentId)
+      );
+      allow create: if isSignedIn() &&
+                    isValidId(requestId) &&
+                    requestId == request.auth.uid &&
+                    isValidJoinRequest(incoming()) &&
+                    incoming().status == 'pending' &&
+                    exists(/databases/$(database)/documents/tournaments/$(tournamentId));
+      allow update: if isSignedIn() && isValidId(requestId) && (
+        (
+          isTournamentEditor(tournamentId) &&
+          incoming().userId == existing().userId &&
+          incoming().tournamentId == existing().tournamentId &&
+          incoming().status in ['pending', 'accepted', 'rejected'] &&
+          (!('teamId' in incoming()) || isValidId(incoming().teamId)) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'teamId', 'updatedAt'])
+        ) ||
+        (
+          isOwner(existing().userId) &&
+          isValidJoinRequest(incoming()) &&
+          incoming().status == 'pending' &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['teamName', 'shortName', 'teamNumber', 'logoURL', 'message', 'status', 'userName', 'userPhoto', 'updatedAt'])
+        )
+      );
+      allow delete: if isSignedIn() && isValidId(requestId) && (
+        resource.data.userId == request.auth.uid ||
+        isTournamentEditor(tournamentId)
+      );
+    }
+
+    // Opponent Team Chat Helpers & Rules
+    function isTournamentChatEnabled(tId) {
+      return exists(/databases/$(database)/documents/tournaments/$(tId)) && (
+        !('chatEnabled' in get(/databases/$(database)/documents/tournaments/$(tId)).data) ||
+        get(/databases/$(database)/documents/tournaments/$(tId)).data.chatEnabled != false
+      );
+    }
+
+    function isTeamParticipant(tId, teamId) {
+      return isSignedIn() &&
+             isValidId(teamId) &&
+             exists(/databases/$(database)/documents/tournaments/$(tId)/teams/$(teamId)) && (
+               ('captainId' in get(/databases/$(database)/documents/tournaments/$(tId)/teams/$(teamId)).data &&
+                get(/databases/$(database)/documents/tournaments/$(tId)/teams/$(teamId)).data.captainId == request.auth.uid) ||
+               ('creatorId' in get(/databases/$(database)/documents/tournaments/$(tId)/teams/$(teamId)).data &&
+                get(/databases/$(database)/documents/tournaments/$(tId)/teams/$(teamId)).data.creatorId == request.auth.uid)
+             );
+    }
+
+    match /tournaments/{tournamentId}/chats/{chatId} {
+      function isValidChatThread(data) {
+        return data.keys().hasAll(['tournamentId', 'teamAId', 'teamBId', 'participantUids']) &&
+               data.tournamentId == tournamentId &&
+               isValidId(data.teamAId) &&
+               isValidId(data.teamBId) &&
+               data.teamAId != data.teamBId &&
+               data.participantUids is list &&
+               data.participantUids.size() <= 10 &&
+               (data.participantUids.size() == 0 || data.participantUids[0] is string) &&
+               (!('lastMessageText' in data) || (data.lastMessageText is string && data.lastMessageText.size() <= 200)) &&
+               (!('lastSenderUid' in data) || (data.lastSenderUid is string && data.lastSenderUid.size() <= 128)) &&
+               (!('lastSenderTeamId' in data) || (data.lastSenderTeamId is string && data.lastSenderTeamId.size() <= 128)) &&
+               (!('lastSenderName' in data) || (data.lastSenderName is string && data.lastSenderName.size() <= 120)) &&
+               (!('lastSenderTeamName' in data) || (data.lastSenderTeamName is string && data.lastSenderTeamName.size() <= 80));
+      }
+
+      function canAccessExistingChat() {
+        return isTournamentEditor(tournamentId) ||
+               (existing().participantUids is list && request.auth.uid in existing().participantUids) ||
+               isTeamParticipant(tournamentId, existing().teamAId) ||
+               isTeamParticipant(tournamentId, existing().teamBId);
+      }
+
+      allow get: if isSignedIn() && isValidId(chatId) && (resource == null || canAccessExistingChat());
+      allow list: if isSignedIn() && (
+        isTournamentEditor(tournamentId) ||
+        (resource.data.participantUids is list && request.auth.uid in resource.data.participantUids)
+      );
+      allow create: if isSignedIn() &&
+                    isValidId(chatId) &&
+                    isTournamentChatEnabled(tournamentId) &&
+                    isValidChatThread(incoming()) &&
+                    exists(/databases/$(database)/documents/tournaments/$(tournamentId)/teams/$(incoming().teamAId)) &&
+                    exists(/databases/$(database)/documents/tournaments/$(tournamentId)/teams/$(incoming().teamBId)) &&
+                    (
+                      isTournamentEditor(tournamentId) ||
+                      isTeamParticipant(tournamentId, incoming().teamAId) ||
+                      isTeamParticipant(tournamentId, incoming().teamBId)
+                    );
+      allow update: if isSignedIn() &&
+                    isValidId(chatId) &&
+                    isTournamentChatEnabled(tournamentId) &&
+                    isValidChatThread(incoming()) &&
+                    incoming().tournamentId == existing().tournamentId &&
+                    incoming().teamAId == existing().teamAId &&
+                    incoming().teamBId == existing().teamBId &&
+                    incoming().diff(existing()).affectedKeys().hasOnly(['participantUids', 'lastMessageText', 'lastSenderUid', 'lastSenderTeamId', 'lastSenderName', 'lastSenderTeamName', 'lastMessageAt', 'updatedAt']) &&
+                    canAccessExistingChat();
+      allow delete: if isTournamentEditor(tournamentId);
+
+      match /messages/{messageId} {
+        function canAccessParentChat() {
+          return isTournamentEditor(tournamentId) || (
+            exists(/databases/$(database)/documents/tournaments/$(tournamentId)/chats/$(chatId)) && (
+              (get(/databases/$(database)/documents/tournaments/$(tournamentId)/chats/$(chatId)).data.participantUids is list &&
+               request.auth.uid in get(/databases/$(database)/documents/tournaments/$(tournamentId)/chats/$(chatId)).data.participantUids) ||
+              isTeamParticipant(tournamentId, get(/databases/$(database)/documents/tournaments/$(tournamentId)/chats/$(chatId)).data.teamAId) ||
+              isTeamParticipant(tournamentId, get(/databases/$(database)/documents/tournaments/$(tournamentId)/chats/$(chatId)).data.teamBId)
+            )
+          );
+        }
+
+        function isValidChatMessage(data) {
+          return data.keys().hasAll(['chatId', 'tournamentId', 'senderUid', 'senderName', 'senderRole', 'text']) &&
+                 data.chatId == chatId &&
+                 data.tournamentId == tournamentId &&
+                 data.senderUid == request.auth.uid &&
+                 data.senderName is string && data.senderName.size() > 0 && data.senderName.size() <= 120 &&
+                 data.senderRole in ['team', 'host'] &&
+                 data.text is string && data.text.size() > 0 && data.text.size() <= 1000 &&
+                 (!('senderPhoto' in data) || (data.senderPhoto is string && data.senderPhoto.size() <= 500)) &&
+                 (!('senderTeamId' in data) || isValidId(data.senderTeamId)) &&
+                 (!('senderTeamName' in data) || (data.senderTeamName is string && data.senderTeamName.size() <= 80)) &&
+                 (
+                   (data.senderRole == 'host' && isTournamentEditor(tournamentId)) ||
+                   (data.senderRole == 'team' && (
+                     isTournamentEditor(tournamentId) ||
+                     ('senderTeamId' in data && isTeamParticipant(tournamentId, data.senderTeamId))
+                   ))
+                 );
+        }
+
+        allow get: if isSignedIn() && isValidId(chatId) && isValidId(messageId) && canAccessParentChat();
+        allow list: if isSignedIn() && isValidId(chatId) && canAccessParentChat();
+        allow create: if isSignedIn() &&
+                      isValidId(chatId) &&
+                      isValidId(messageId) &&
+                      isTournamentChatEnabled(tournamentId) &&
+                      isValidChatMessage(incoming()) &&
+                      canAccessParentChat();
+        allow delete: if isSignedIn() && isValidId(chatId) && isValidId(messageId) && (
+          resource.data.senderUid == request.auth.uid ||
+          isTournamentEditor(tournamentId)
+        );
+      }
     }
 
     // Support collectionGroup queries for teams
@@ -140,8 +336,33 @@ service cloud.firestore {
 
     // Recruitment Rules
     match /recruitment/{postId} {
+      function isValidRecruitmentPayload(data) {
+        return data.content is string &&
+               data.content.size() > 0 &&
+               data.content.size() <= 1000 &&
+               data.type in ['looking_for_team', 'looking_for_player', 'friendly_match', 'efootball_tournament', 'tournament_open'] &&
+               data.category in ['football', 'efootball'] &&
+               (!('userName' in data) || (data.userName is string && data.userName.size() <= 120)) &&
+               (!('isEfootball' in data) || data.isEfootball is bool) &&
+               (!('whatsappLink' in data) || (data.whatsappLink is string && data.whatsappLink.size() <= 300)) &&
+               (!('entryFee' in data) || (data.entryFee is string && data.entryFee.size() <= 60)) &&
+               (!('prizeMoney' in data) || (data.prizeMoney is string && data.prizeMoney.size() <= 60)) &&
+               (!('tournamentId' in data) || (isValidId(data.tournamentId) && exists(/databases/$(database)/documents/tournaments/$(data.tournamentId)))) &&
+               (!('tournamentName' in data) || (data.tournamentName is string && data.tournamentName.size() <= 100)) &&
+               (!('tournamentType' in data) || data.tournamentType in ['league', 'knockout', 'league_playoff']) &&
+               (!('maxTeams' in data) || (data.maxTeams is number && data.maxTeams >= 2 && data.maxTeams <= 64));
+      }
+
       allow read, list: if true;
-      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow create: if isSignedIn() &&
+                    isValidId(postId) &&
+                    incoming().userId == request.auth.uid &&
+                    isValidRecruitmentPayload(incoming());
+      allow update: if isSignedIn() &&
+                    isValidId(postId) &&
+                    existing().userId == request.auth.uid &&
+                    incoming().userId == existing().userId &&
+                    isValidRecruitmentPayload(incoming());
       allow delete: if isSignedIn() && resource.data.userId == request.auth.uid;
     }
 
@@ -149,6 +370,26 @@ service cloud.firestore {
     match /short_urls/{shortId} {
       allow read: if true;
       allow create: if true;
+    }
+
+    // Presence Rules (Online user tracking - readable only by shibilsbl007@gmail.com)
+    function isPresenceViewer() {
+      return isSignedIn() &&
+             request.auth.token.email_verified == true &&
+             request.auth.token.email.lower() == 'shibilsbl007@gmail.com';
+    }
+
+    match /presence/{presenceId} {
+      allow get, list: if isPresenceViewer();
+      allow create, update: if isValidId(presenceId) &&
+                               incoming().keys().hasAll(['id', 'updatedAt', 'state']) &&
+                               incoming().keys().hasOnly(['id', 'userId', 'updatedAt', 'state']) &&
+                               incoming().id == presenceId &&
+                               incoming().updatedAt is number &&
+                               incoming().state in ['online', 'away', 'offline'] &&
+                               (!('userId' in incoming()) || incoming().userId == null || (isSignedIn() && incoming().userId == request.auth.uid));
+      allow delete: if isPresenceViewer() ||
+                       (isSignedIn() && resource != null && resource.data.userId == request.auth.uid);
     }
   }
 }
